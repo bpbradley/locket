@@ -149,6 +149,71 @@ impl TryFrom<&PathBuf> for CanonicalPath {
     }
 }
 
+/// A relative path with no root and no `..` components.
+///
+/// Joining a `RelPath` onto an absolute root always yields a path inside
+/// that root, making it safe destination material. Invalid input is
+/// rejected, never rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RelPath(PathBuf);
+
+impl RelPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn into_inner(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl FromStr for RelPath {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.contains('\0') {
+            return Err("path cannot contain null bytes".to_string());
+        }
+        let mut cleaned = PathBuf::new();
+        for component in Path::new(s).components() {
+            match component {
+                Component::Normal(part) => cleaned.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(format!("path '{s}' cannot contain '..' components"));
+                }
+                Component::RootDir | Component::Prefix(..) => {
+                    return Err(format!("path '{s}' must be relative"));
+                }
+            }
+        }
+        if cleaned.as_os_str().is_empty() {
+            return Err("path cannot be empty".to_string());
+        }
+        Ok(RelPath(cleaned))
+    }
+}
+
+impl TryFrom<String> for RelPath {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl AsRef<Path> for RelPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RelPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
 /// Extension trait for `Path` to provide robust normalization and security checks.
 trait PathExt {
     /// Logically cleans the path by resolving `.` and `..` components.
@@ -491,6 +556,39 @@ mod tests {
             let canon = CanonicalPath::try_new(&link_path).unwrap();
             // CanonicalPath should resolve the symlink to the real file
             assert_eq!(canon.into_inner(), file_path.canonicalize().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_rel_path_accepts_confined_input() {
+        let cases = [
+            ("db_pass", "db_pass"),
+            ("db/db_pass", "db/db_pass"),
+            ("./db/db_pass", "db/db_pass"),
+            ("a/./b", "a/b"),
+            ("a//b", "a/b"),
+        ];
+        for (input, expected) in cases {
+            let rel: RelPath = input.parse().unwrap_or_else(|e| panic!("'{input}': {e}"));
+            assert_eq!(rel.as_path(), Path::new(expected), "input '{input}'");
+        }
+    }
+
+    #[test]
+    fn test_rel_path_rejects_escapes() {
+        for input in [
+            "..",
+            "../etc/passwd",
+            "a/../b",
+            "/abs/path",
+            "",
+            ".",
+            "a\0b",
+        ] {
+            assert!(
+                RelPath::from_str(input).is_err(),
+                "'{input}' should be rejected"
+            );
         }
     }
 
