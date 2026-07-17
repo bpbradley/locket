@@ -1,11 +1,10 @@
 use super::types::MountFlags;
+use crate::binding::FileSecret;
 use crate::config::parsers::polymorphic_vec;
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::{ProviderArgs, SecretsProvider};
-use crate::secrets::{
-    InjectFailurePolicy, MemSize, Secret, SecretFileManager, SecretManagerConfig,
-};
+use crate::secrets::{InjectFailurePolicy, MemSize, SecretFileManager, SecretManagerConfig};
 use crate::volume::types::DockerOptions;
 use crate::write::{FileWriter, FileWriterArgs, FsMode};
 use clap::Args;
@@ -16,7 +15,7 @@ use std::sync::Arc;
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeSpec {
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<FileSecret>,
     pub watch: bool,
     pub inject_failure_policy: InjectFailurePolicy,
     pub max_file_size: MemSize,
@@ -73,12 +72,12 @@ pub struct VolumeArgs {
         long,
         alias = "secret",
         env = "LOCKET_VOLUME_DEFAULT_SECRETS",
-        value_name = "label={{template}} or /path/to/template",
-        value_delimiter = ',',
+        value_name = "[dest=]{{template}} | [dest=]@path",
+        value_delimiter = '\n',
         hide_env_values = true
     )]
     #[serde(default, deserialize_with = "polymorphic_vec", alias = "secret")]
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<FileSecret>,
 
     /// Default behavior for file watching.
     ///

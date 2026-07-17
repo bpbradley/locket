@@ -3,13 +3,36 @@
 //! This module defines the `SecretFileRegistry`, which maintains
 //! a mapping of secret source files to their intended output destinations
 //! based on configured path mappings and `SecretFile` definitions.
-use crate::path::{AbsolutePath, CanonicalPath, PathMapping};
+use crate::path::{AbsolutePath, CanonicalPath};
 use crate::secrets::{MemSize, SecretError, SecretSource, file::SecretFile};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::path::PathBuf;
 use tracing::{debug, warn};
 use walkdir::WalkDir;
+
+/// A mapping of a source directory or file to a destination path.
+///
+/// Constructed when directory-source bindings are lowered; it is not a
+/// configuration surface. The `CanonicalPath` source carries the
+/// must-exist-on-disk guarantee.
+#[derive(Debug, Clone)]
+pub struct PathMapping {
+    src: CanonicalPath,
+    dst: AbsolutePath,
+}
+
+impl PathMapping {
+    pub fn new(src: CanonicalPath, dst: AbsolutePath) -> Self {
+        Self { src, dst }
+    }
+    pub fn src(&self) -> &CanonicalPath {
+        &self.src
+    }
+    pub fn dst(&self) -> &AbsolutePath {
+        &self.dst
+    }
+}
 
 #[derive(Debug, Clone)]
 enum RegistryKind {
@@ -283,6 +306,10 @@ impl SecretFileRegistry {
     pub fn iter(&self) -> impl Iterator<Item = &SecretFile> {
         self.files.values().map(|e| &e.file)
     }
+
+    pub fn mappings(&self) -> &[PathMapping] {
+        &self.mappings
+    }
 }
 
 #[cfg(test)]
@@ -293,11 +320,10 @@ mod tests {
     use tempfile::tempdir;
 
     fn make_mapping(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> PathMapping {
-        PathMapping::try_new(
+        PathMapping::new(
             CanonicalPath::try_new(src).expect("test source must exist"),
             AbsolutePath::new(dst),
         )
-        .expect("mapping creation failed")
     }
 
     #[test]

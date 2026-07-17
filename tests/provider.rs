@@ -2,13 +2,13 @@
 
 use async_trait::async_trait;
 use locket::{
-    path::{AbsolutePath, CanonicalPath, PathMapping},
+    binding::FileSecret,
+    path::AbsolutePath,
     provider::{ProviderError, ReferenceParser, SecretReference, SecretsProvider},
     secrets::{InjectFailurePolicy, SecretError, SecretFileManager, SecretManagerConfig},
 };
 use secrecy::SecretString;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -76,8 +76,12 @@ fn setup(
 
     std::fs::write(tpl_dir.join(tpl_name), tpl_content).unwrap();
 
+    let mapping: FileSecret = format!("{}/=@{}/", out_dir.display(), tpl_dir.display())
+        .parse()
+        .expect("binding must parse");
+
     let config = SecretManagerConfig {
-        map: vec![make_mapping(&tpl_dir, &out_dir)],
+        secrets: vec![mapping],
         out: AbsolutePath::new(&out_dir),
         ..Default::default()
     };
@@ -172,12 +176,4 @@ async fn test_ignore_unknown_providers() {
 
     // The op:// tag should be preserved exactly as is because the provider didn't recognize it
     assert_eq!(result, "A: {{ op://real/secret }}\nB: value");
-}
-
-fn make_mapping(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> PathMapping {
-    PathMapping::try_new(
-        CanonicalPath::try_new(src).expect("test source must exist"),
-        AbsolutePath::new(dst),
-    )
-    .expect("mapping creation failed")
 }

@@ -1,6 +1,7 @@
+use crate::binding::FileSecret;
 use crate::config::parsers::polymorphic_vec;
-use crate::path::{AbsolutePath, PathMapping};
-use crate::secrets::{MemSize, Secret, SecretError};
+use crate::path::AbsolutePath;
+use crate::secrets::MemSize;
 use crate::write::{FileWriter, FileWriterArgs};
 use clap::{Args, ValueEnum};
 use locket_derive::LayeredConfig;
@@ -8,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct SecretManagerConfig {
-    pub map: Vec<PathMapping>,
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<FileSecret>,
     pub out: AbsolutePath,
     pub inject_failure_policy: InjectFailurePolicy,
     pub max_file_size: MemSize,
@@ -19,7 +19,6 @@ pub struct SecretManagerConfig {
 impl Default for SecretManagerConfig {
     fn default() -> Self {
         SecretManagerConfig {
-            map: Vec::new(),
             secrets: Vec::new(),
             #[cfg(target_os = "linux")]
             out: AbsolutePath::new("/run/secrets/locket"),
@@ -35,36 +34,6 @@ impl Default for SecretManagerConfig {
 }
 
 impl SecretManagerConfig {
-    pub fn validate_structure(&mut self) -> Result<(), SecretError> {
-        let mut sources = Vec::new();
-        let mut destinations = Vec::new();
-
-        for m in &self.map {
-            sources.push(m.src());
-            destinations.push(m.dst());
-        }
-        destinations.push(&self.out);
-
-        // Check for feedback loops and self-destruct scenarios
-        for src in &sources {
-            for dst in &destinations {
-                if dst.starts_with(src) {
-                    return Err(SecretError::Loop {
-                        src: src.to_path_buf(),
-                        dst: dst.to_path_buf(),
-                    });
-                }
-                if src.starts_with(dst) {
-                    return Err(SecretError::Destructive {
-                        src: src.to_path_buf(),
-                        dst: dst.to_path_buf(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn with_writer(mut self, writer: FileWriter) -> Self {
         self.writer = writer;
         self
@@ -80,13 +49,8 @@ impl SecretManagerConfig {
         self
     }
 
-    pub fn with_secrets(mut self, secrets: Vec<Secret>) -> Self {
+    pub fn with_secrets(mut self, secrets: Vec<FileSecret>) -> Self {
         self.secrets = secrets;
-        self
-    }
-
-    pub fn with_mappings(mut self, mappings: Vec<PathMapping>) -> Self {
-        self.map = mappings;
         self
     }
 }
@@ -116,74 +80,54 @@ impl std::fmt::Display for InjectFailurePolicy {
 #[serde(rename_all = "kebab-case")]
 #[locket(try_into = "SecretManagerConfig")]
 pub struct SecretManagerArgs {
-    /// Mapping of source paths to destination paths.
+    /// Secret bindings in the form `[DEST=]SOURCE`
     ///
-    /// Maps sources (holding secret templates) to destination paths
-    /// (where secrets are materialized) in the form `SRC:DST` or `SRC=DST`.
+    /// Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory
+    /// on disk. DEST is a path relative to `--out`, or an absolute path.
+    /// A trailing `/` marks a directory destination. Omitting DEST derives
+    /// it from the source file name.
     ///
-    /// Multiple mappings can be provided, separated by commas, or supplied
-    /// multiple times as arguments.
-    ///
-    /// Example: `--map /templates:/run/secrets/app`
-    ///
-    /// **CLI Default:** No mappings
-    /// {n}**Docker Default:** `/templates:/run/secrets/locket`
-    #[arg(
-        long,
-        alias = "secret_map",
-        env = "SECRET_MAP",
-        value_delimiter = ',',
-        hide_env_values = true
-    )]
-    #[serde(alias = "secret_map", default, deserialize_with = "polymorphic_vec")]
-    #[locket(docs = "
-        TOML syntax supports list of strings or map form:
-        List form:
-        map = [\"/templates:/run/secrets/app\", \"/config:/run/secrets/config\"]
-
-        Map form:
-        [map]
-        source = \"/templates\"
-        destination = \"/run/secrets/app\"
-        [map]
-        source = \"/config\"
-        destination = \"/run/secrets/config\"
-    ")]
-    pub map: Vec<PathMapping>,
-
-    /// Additional secret values specified as LABEL=SECRET_TEMPLATE
-    ///
-    /// Multiple values can be provided, separated by commas.
-    /// Or supplied multiple times as arguments.
-    ///
-    /// Loading from file is supported via `LABEL=@/path/to/file`.
+    /// Repeat the flag for multiple bindings. Values provided via the
+    /// environment variable are newline separated.
     ///
     /// Example:
     ///
     /// ```sh
     ///     --secret db_password={{op://..}}
-    ///     --secret api_key={{op://..}}
+    ///     --secret db/db_password={{op://..}}
+    ///     --secret auth_key=@/templates/key.pem
+    ///     --secret /run/secrets/app/=@/templates/app/
+    ///     --secret @/templates/secrets.yaml
     /// ```
     #[arg(
         long,
         alias = "secret",
         env = "LOCKET_SECRETS",
-        value_name = "label={{template}}",
-        value_delimiter = ',',
+        value_name = "[dest=]{{template}} | [dest=]@path",
+        value_delimiter = '\n',
         hide_env_values = true
     )]
     #[serde(alias = "secret", deserialize_with = "polymorphic_vec", default)]
     #[locket(docs = "
-        TOML syntax supports list of strings or map form:
-        List form:
-        secrets = [\"db_password={{..}}\", \"api_key={{..}}\"]
+        TOML syntax supports string list, table, or structured forms:
+        List form (CLI grammar):
+        secrets = [\"db_password={{..}}\", \"app/=@/templates/app/\"]
 
-        Map form:
+        Table form:
         [secrets]
         db_password = \"{{..}}\"
-        api_key = \"{{..}}\"
+        \"db/db_password\" = \"{{..}}\"
+
+        Structured form:
+        [[secrets]]
+        dst = \"db/db_password\"
+        template = \"{{..}}\"
+
+        [[secrets]]
+        dst = \"/run/secrets/app/\"
+        file = \"/templates/app\"
     ")]
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<FileSecret>,
 
     /// Directory where secret values (literals) are materialized
     #[arg(long, env = "DEFAULT_SECRET_DIR")]
@@ -206,59 +150,4 @@ pub struct SecretManagerArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub writer: FileWriterArgs,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde::Deserialize;
-
-    #[derive(Deserialize, Debug)]
-    struct TestWrapper {
-        #[serde(deserialize_with = "crate::config::parsers::polymorphic_vec")]
-        secrets: Vec<Secret>,
-    }
-
-    #[test]
-    fn test_list_syntax_named_and_anonymous() {
-        let toml_input = r#"
-            secrets = [
-                "name=template",
-                "."
-            ]
-        "#;
-
-        let parsed: TestWrapper = toml::from_str(toml_input).expect("Should parse list");
-        assert_eq!(parsed.secrets.len(), 2);
-
-        let named = &parsed.secrets[0];
-        let anonymous = &parsed.secrets[1];
-        if let Secret::Named {
-            key: label,
-            source: _value,
-        } = named
-        {
-            assert_eq!(label.as_ref(), "name");
-        } else {
-            panic!("Expected first secret to be Named, but got: {:?}", named);
-        }
-        assert!(matches!(anonymous, Secret::Anonymous(_)));
-    }
-
-    #[test]
-    fn test_map_syntax_converts_to_named() {
-        let toml_input = r#"
-            [secrets]
-            key = "val"
-            "custom" = "val"
-        "#;
-
-        let parsed: TestWrapper = toml::from_str(toml_input).expect("Should parse map");
-
-        assert_eq!(parsed.secrets.len(), 2);
-
-        let debug_out = format!("{:?}", parsed.secrets);
-        assert!(debug_out.contains("key"));
-        assert!(debug_out.contains("custom"));
-    }
 }

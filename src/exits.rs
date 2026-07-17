@@ -26,6 +26,7 @@ impl LocketExitCode {
                 SecretError::Task(_) => sysexits::ExitCode::Software.into(),
                 SecretError::SourceTooLarge { .. } => sysexits::ExitCode::DataErr.into(),
                 SecretError::Collision { .. } => sysexits::ExitCode::Usage.into(),
+                SecretError::SourceConflict { .. } => sysexits::ExitCode::Usage.into(),
                 SecretError::StructureConflict { .. } => sysexits::ExitCode::Usage.into(),
                 SecretError::SourceMissing(_) => sysexits::ExitCode::NoInput.into(),
                 SecretError::Loop { .. } => sysexits::ExitCode::Usage.into(),

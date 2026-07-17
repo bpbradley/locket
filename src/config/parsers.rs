@@ -86,15 +86,6 @@ pub fn vec_dedup<T: PartialEq>(mut base: Vec<T>, top: Vec<T>) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path::PathMapping;
-    use serde::Deserialize;
-    #[derive(Deserialize)]
-
-    struct Config {
-        #[serde(deserialize_with = "polymorphic_vec")]
-        map: Vec<PathMapping>,
-    }
-
     #[test]
     fn test_vec_replace() {
         let base = vec!["a", "b"];
@@ -123,28 +114,5 @@ mod tests {
 
         let merged = vec_dedup(base, top);
         assert_eq!(merged, vec![1, 1, 2, 3]);
-    }
-
-    #[test]
-    fn test_path_mapping_polymorphism() {
-        let source_file = tempfile::NamedTempFile::new().unwrap();
-        let src_path = source_file.path().to_str().unwrap();
-
-        let toml_input = format!(
-            r#"
-                map = [
-                    "{src}:/tmp/dst1",
-                    {{ src = "{src}", dst = "/tmp/dst2" }}
-                ]
-                "#,
-            src = src_path
-        );
-
-        let config: Config = toml::from_str(&toml_input).expect("Parsing failed");
-
-        assert_eq!(config.map.len(), 2);
-
-        assert_eq!(config.map[0].src().as_path(), source_file.path());
-        assert_eq!(config.map[1].src().as_path(), source_file.path());
     }
 }

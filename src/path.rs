@@ -5,7 +5,6 @@
 //!
 //! Using these utilities prevents path traversal vulnerabilities when handling user inputs.
 
-use crate::config::parsers::TryFromKv;
 use crate::secrets::SecretError;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -276,60 +275,6 @@ impl PathExt for Path {
     }
 }
 
-/// A validated mapping of a source path to a destination path.
-///
-/// Used for mapping secret templates (input) to their materialized locations (output).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PathMapping {
-    #[serde(alias = "source")]
-    src: CanonicalPath,
-    #[serde(alias = "dest")]
-    dst: AbsolutePath,
-}
-
-impl TryFromKv for PathMapping {
-    type Err = SecretError;
-    fn try_from_kv(key: String, val: String) -> Result<Self, SecretError> {
-        let dst = val.parse().map_err(SecretError::Parse)?;
-        PathMapping::try_new(CanonicalPath::try_new(key)?, dst)
-    }
-}
-
-impl PathMapping {
-    /// Creates a new mapping where the source MUST exist.
-    ///
-    /// This calls `canon()` on the source, ensuring it is a valid path on disk.
-    /// The destination does not need to exist, so it is only made absolute.
-    pub fn try_new(src: CanonicalPath, dst: AbsolutePath) -> Result<Self, SecretError> {
-        Ok(Self { src, dst })
-    }
-    pub fn src(&self) -> &CanonicalPath {
-        &self.src
-    }
-    pub fn dst(&self) -> &AbsolutePath {
-        &self.dst
-    }
-}
-
-impl FromStr for PathMapping {
-    type Err = String;
-
-    /// Parse a path mapping from a string of the form "SRC:DST" or "SRC=DST".
-    fn from_str(s: &str) -> Result<PathMapping, String> {
-        let (src, dst) = s
-            .split_once(':')
-            .or_else(|| s.split_once('='))
-            .ok_or_else(|| {
-                format!(
-                    "Invalid mapping format '{}'. Expected SRC:DST or SRC=DST",
-                    s
-                )
-            })?;
-        PathMapping::try_new(CanonicalPath::from_str(src)?, AbsolutePath::from_str(dst)?)
-            .map_err(|e| format!("Failed to create PathMapping '{}': {}", src, e))
-    }
-}
-
 impl Deref for AbsolutePath {
     type Target = Path;
 
@@ -590,26 +535,5 @@ mod tests {
                 "'{input}' should be rejected"
             );
         }
-    }
-
-    #[test]
-    fn test_mapping_parse() {
-        let tmp = tempdir().unwrap();
-        let src = tmp.path().join("src");
-        std::fs::write(&src, "").unwrap();
-        let src_str = src.to_str().unwrap();
-
-        // Valid parse
-        let s = format!("{}:/dst", src_str);
-        let m = PathMapping::from_str(&s).expect("should parse valid mapping");
-        assert_eq!(m.src(), src.canonicalize().unwrap().as_path());
-        assert_eq!(m.dst(), Path::new("/dst")); // AbsolutePath::new handles the root
-
-        // Invalid format
-        assert!(PathMapping::from_str("garbage").is_err());
-
-        // Missing source file
-        let s_missing = format!("{}_missing:/dst", src_str);
-        assert!(PathMapping::from_str(&s_missing).is_err());
     }
 }

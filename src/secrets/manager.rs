@@ -3,18 +3,165 @@
 //! This module defines the `SecretFileManager`, which is responsible for
 //! managing secret files based on file-backed templates containing secret references.
 
+use crate::binding::{Binding, DestKind, FileSecret, Source};
 use crate::events::{EventHandler, FsEvent, HandlerError};
 use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::SecretsProvider;
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
-use crate::secrets::registry::SecretFileRegistry;
-use crate::secrets::{SecretError, SecretSource, file::SecretFile};
+use crate::secrets::registry::{PathMapping, SecretFileRegistry};
+use crate::secrets::{MemSize, SecretError, file::SecretFile};
 use crate::template::Template;
 use async_trait::async_trait;
 use secrecy::ExposeSecret;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+/// A validated execution plan for injection. what the configured bindings
+/// materialize to at runtime, computed before injection
+///
+/// Bindings lower into three classes: inline sources become literal files, 
+/// disk file sources become pinned files,
+/// and disk directory sources become registry mappings. 
+/// 
+/// Construction validates the result, so an invalid plan cannot exist.
+struct InjectionPlan {
+    literals: Vec<SecretFile>,
+    pinned: Vec<SecretFile>,
+    mappings: Vec<PathMapping>,
+}
+
+impl InjectionPlan {
+    fn new(
+        secrets: &[FileSecret],
+        out: &AbsolutePath,
+        max_file_size: MemSize,
+    ) -> Result<Self, SecretError> {
+        let plan = Self::lower(secrets, out, max_file_size)?;
+        plan.validate_distinct_sources()?;
+        plan.validate_structure(out)?;
+        Ok(plan)
+    }
+
+    fn lower(
+        secrets: &[FileSecret],
+        out: &AbsolutePath,
+        max_file_size: MemSize,
+    ) -> Result<Self, SecretError> {
+        let mut plan = Self {
+            literals: Vec::new(),
+            pinned: Vec::new(),
+            mappings: Vec::new(),
+        };
+
+        for secret in secrets {
+            match secret.binding() {
+                Binding::Bound { dst, src } => match src {
+                    Source::Inline(template) => {
+                        plan.literals.push(SecretFile::literal(
+                            dst.to_string(),
+                            template.clone(),
+                            dst.resolve(out),
+                        ));
+                    }
+                    Source::Disk(path) if path.is_dir() => {
+                        plan.mappings
+                            .push(PathMapping::new(path.clone(), dst.resolve(out)));
+                    }
+                    Source::Disk(path) => {
+                        let dest = match dst.kind() {
+                            DestKind::File => dst.resolve(out),
+                            DestKind::Dir => dst.resolve(out).join(derive_filename(path)?),
+                        };
+                        plan.pinned
+                            .push(SecretFile::from_file(path.clone(), dest, max_file_size)?);
+                    }
+                },
+                Binding::Anonymous(path) => {
+                    if path.is_dir() {
+                        plan.mappings
+                            .push(PathMapping::new(path.clone(), out.clone()));
+                    } else {
+                        let dest = out.join(derive_filename(path)?);
+                        plan.pinned
+                            .push(SecretFile::from_file(path.clone(), dest, max_file_size)?);
+                    }
+                }
+            }
+        }
+
+        Ok(plan)
+    }
+
+    /// Rejects two bindings sharing one source path.
+    ///
+    /// The registry resolves a source to a single destination (pinned files
+    /// are keyed by source, directory mappings by longest prefix), so a
+    /// duplicated source would silently drop one binding instead of fanning
+    /// out.
+    fn validate_distinct_sources(&self) -> Result<(), SecretError> {
+        let mut seen: std::collections::HashMap<&std::path::Path, &AbsolutePath> =
+            std::collections::HashMap::new();
+
+        let pinned = self
+            .pinned
+            .iter()
+            .filter_map(|f| f.source().path().map(|p| (p.as_path(), f.dest())));
+        let mapped = self.mappings.iter().map(|m| (m.src().as_path(), m.dst()));
+
+        for (src, dst) in pinned.chain(mapped) {
+            if let Some(first) = seen.insert(src, dst) {
+                return Err(SecretError::SourceConflict {
+                    src: src.to_path_buf(),
+                    first: first.to_path_buf(),
+                    second: dst.to_path_buf(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects feedback loops (an output directory inside a watched source)
+    /// and self-destruct scenarios (a source inside an output directory).
+    fn validate_structure(&self, out: &AbsolutePath) -> Result<(), SecretError> {
+        let mut destinations: Vec<&AbsolutePath> = Vec::new();
+        for m in &self.mappings {
+            destinations.push(m.dst());
+        }
+        for f in self.pinned.iter().chain(self.literals.iter()) {
+            destinations.push(f.dest());
+        }
+        destinations.push(out);
+
+        for m in &self.mappings {
+            let src = m.src();
+            for dst in &destinations {
+                if dst.starts_with(src) {
+                    return Err(SecretError::Loop {
+                        src: src.to_path_buf(),
+                        dst: dst.to_path_buf(),
+                    });
+                }
+                if src.starts_with(dst) {
+                    return Err(SecretError::Destructive {
+                        src: src.to_path_buf(),
+                        dst: dst.to_path_buf(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn derive_filename(path: &CanonicalPath) -> Result<&str, SecretError> {
+    path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+        SecretError::Parse(format!(
+            "Could not derive a valid filename from path: {:?}",
+            path
+        ))
+    })
+}
 
 /// Manager for secret files, responsible for resolving and materializing secrets
 /// based on templates and secret references.
@@ -30,28 +177,17 @@ pub struct SecretFileManager {
 
 impl SecretFileManager {
     pub fn new(
-        mut config: SecretManagerConfig,
+        config: SecretManagerConfig,
         provider: Arc<dyn SecretsProvider>,
     ) -> Result<Self, SecretError> {
-        config.validate_structure()?;
+        let plan = InjectionPlan::new(&config.secrets, &config.out, config.max_file_size)?;
 
-        let mut pinned = Vec::new();
-        let mut literals = Vec::new();
-
-        for s in &config.secrets {
-            let f = SecretFile::from_secret(s.clone(), &config.out, config.max_file_size)?;
-            match f.source() {
-                SecretSource::File(_) => pinned.push(f),
-                SecretSource::Literal { .. } => literals.push(f),
-            }
-        }
-
-        let registry = SecretFileRegistry::new(config.map.clone(), pinned, config.max_file_size);
+        let registry = SecretFileRegistry::new(plan.mappings, plan.pinned, config.max_file_size);
 
         let manager = Self {
             config,
             registry,
-            literals,
+            literals: plan.literals,
             provider,
         };
 
@@ -74,8 +210,8 @@ impl SecretFileManager {
             .iter()
             .filter_map(|f| f.source().path().map(|p| AbsolutePath::from(p.clone())));
         let mapped = self
-            .config
-            .map
+            .registry
+            .mappings()
             .iter()
             .map(|m| AbsolutePath::from(m.src().clone()));
 
@@ -426,20 +562,89 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn secret_value_sanitization() {
-        let root = AbsolutePath::new("/");
+    fn lowering_resolves_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["key_a.pem", "key_b.pem", "key_c.pem"] {
+            std::fs::write(tmp.path().join(name), "content").unwrap();
+        }
+        let dir_a = tmp.path().join("templates_a");
+        let dir_b = tmp.path().join("templates_b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
 
-        let v = SecretFile::from_template("Db_Password".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/Db_Password"));
+        let out = AbsolutePath::new("/out");
+        let secrets: Vec<FileSecret> = [
+            "db/db_pass={{ bao://x }}".to_string(),
+            format!("app/=@{}", tmp.path().join("key_a.pem").display()),
+            format!("/exact/key=@{}", tmp.path().join("key_b.pem").display()),
+            format!("mapped/=@{}/", dir_a.display()),
+            format!("@{}", tmp.path().join("key_c.pem").display()),
+            format!("@{}/", dir_b.display()),
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
 
-        let v = SecretFile::from_template("A/B/C".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/ABC"));
+        let plan = InjectionPlan::new(&secrets, &out, MemSize::default()).unwrap();
 
-        let v = SecretFile::from_template("weird name".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/weird name"));
+        let literal_dests: Vec<&Path> = plan.literals.iter().map(|f| f.dest().as_path()).collect();
+        assert_eq!(literal_dests, vec![Path::new("/out/db/db_pass")]);
 
-        let v = SecretFile::from_template("..//--__".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/..--__"));
+        let pinned_dests: Vec<&Path> = plan.pinned.iter().map(|f| f.dest().as_path()).collect();
+        assert_eq!(
+            pinned_dests,
+            vec![
+                Path::new("/out/app/key_a.pem"), // file into dir dest keeps its name
+                Path::new("/exact/key"),
+                Path::new("/out/key_c.pem"), // anonymous derives its name
+            ]
+        );
+
+        let mapping_dsts: Vec<&Path> = plan.mappings.iter().map(|m| m.dst().as_path()).collect();
+        assert_eq!(
+            mapping_dsts,
+            vec![Path::new("/out/mapped"), Path::new("/out")]
+        );
+    }
+
+    #[test]
+    fn duplicate_source_is_rejected_loudly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("key.pem");
+        std::fs::write(&file, "content").unwrap();
+
+        let out = AbsolutePath::new("/out");
+        let secrets: Vec<FileSecret> = [
+            format!("auth_key=@{}", file.display()),
+            format!("@{}", file.display()),
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        assert!(matches!(
+            InjectionPlan::new(&secrets, &out, MemSize::default()),
+            Err(SecretError::SourceConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn structure_rejects_absolute_dest_inside_mapped_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("templates");
+        std::fs::create_dir(&dir).unwrap();
+
+        let out = AbsolutePath::new("/out");
+        let inside = format!("{}/generated={{{{ bao://x }}}}", dir.display());
+        let secrets: Vec<FileSecret> = [format!("mapped/=@{}/", dir.display()), inside]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+
+        assert!(matches!(
+            InjectionPlan::new(&secrets, &out, MemSize::default()),
+            Err(SecretError::Loop { .. })
+        ));
     }
 
     #[test]

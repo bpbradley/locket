@@ -60,9 +60,11 @@ pub enum Command {
     /// ```sh
     /// locket inject --provider bws --bws-token=file:/path/to/token \ # Select the BWS provider
     ///     --out /run/secrets/locket \ # Default output directory
-    ///     --secret=/path/to/secrets.yaml \ # An anonymous secret file, placed in `/run/secrets/locket/secrets.yaml`
-    ///     --secret=auth_key=@key.pem \ # A named secret file, placed in `/run/secrets/locket/auth_key`
-    ///     --map ./tpl:/run/secrets/locket/mapped \ # Maps all templates in `./tpl/` directory to secrets in `/run/secrets/locket/mapped`
+    ///     --secret=db_pass={{bws://..}} \ # An inline secret, placed in `/run/secrets/locket/db_pass`
+    ///     --secret=db/db_pass={{bws://..}} \ # An inline secret, placed in `/run/secrets/locket/db/db_pass`
+    ///     --secret=auth_key=@key.pem \ # A file-backed secret, placed in `/run/secrets/locket/auth_key`
+    ///     --secret=@/path/to/secrets.yaml \ # An anonymous secret file, placed in `/run/secrets/locket/secrets.yaml`
+    ///     --secret=/run/secrets/locket/mapped/=@./tpl/ \ # Maps all templates in `./tpl/` to secrets in `/run/secrets/locket/mapped`
     /// ```
     #[clap(verbatim_doc_comment)]
     Inject(LayeredArgs<InjectArgs>),
@@ -75,7 +77,7 @@ pub enum Command {
     /// ```sh
     /// locket exec --provider bws --bws-token=file:/path/to/token \
     ///     -e locket.env -e OVERRIDE={{ reference }}
-    ///     --map ./tpl/config:/app/config \
+    ///     --secret /app/config/=@./tpl/config/ \
     ///     -- docker compose up -d
     /// ```
     #[cfg(feature = "exec")]

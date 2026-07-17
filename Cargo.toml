@@ -46,7 +46,6 @@ walkdir = "2"
 secrecy = { version = "0.10.3", features = ["serde"] }
 sysexits = "0.13"
 async-trait = "0.1"
-sanitize-filename = "0.6"
 humantime = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -123,7 +122,6 @@ secrecy.workspace = true
 sysexits.workspace = true
 indexmap.workspace = true
 async-trait.workspace = true
-sanitize-filename.workspace = true
 humantime.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

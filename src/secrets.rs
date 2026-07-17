@@ -48,6 +48,15 @@ pub enum SecretError {
         dst: PathBuf,
     },
 
+    #[error(
+        "source {src:?} is bound to multiple destinations ({first:?}, {second:?}); each source can be bound once"
+    )]
+    SourceConflict {
+        src: PathBuf,
+        first: PathBuf,
+        second: PathBuf,
+    },
+
     #[error("structure conflict: {blocker:?} blocks {blocked:?}")]
     StructureConflict { blocker: String, blocked: String },
 

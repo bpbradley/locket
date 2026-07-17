@@ -1,4 +1,4 @@
-use super::{MemSize, Secret, SecretError, SecretSource};
+use super::{MemSize, SecretError, SecretSource};
 use crate::path::{AbsolutePath, CanonicalPath};
 use std::borrow::Cow;
 use std::path::Path;
@@ -24,48 +24,17 @@ impl SecretFile {
             max_size,
         })
     }
-    pub fn from_template(label: String, template: String, root: &AbsolutePath) -> Self {
-        let safe_name = sanitize_filename::sanitize(&label);
-        let dest = root.join(safe_name);
+
+    /// A secret backed by inline template text, materialized at `dest`.
+    ///
+    /// The label identifies the binding in logs; the destination itself is
+    /// resolved by the caller, never derived from the label.
+    pub fn literal(label: String, template: String, dest: AbsolutePath) -> Self {
         Self {
             source: SecretSource::literal(label, template),
             dest,
             max_size: MemSize::MAX,
         }
-    }
-    pub fn from_secret(
-        secret: Secret,
-        root: &AbsolutePath,
-        max_size: MemSize,
-    ) -> Result<Self, SecretError> {
-        let (key, source) = match secret {
-            Secret::Named { key, source } => (key, source),
-            Secret::Anonymous(source) => {
-                let path = source.path().ok_or_else(|| {
-                    SecretError::Parse(
-                        "Cannot derive SecretFile from anonymous literal secret".to_string(),
-                    )
-                })?;
-
-                let filename = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
-                    SecretError::Parse(format!(
-                        "Could not derive a valid filename from path: {:?}",
-                        path
-                    ))
-                })?;
-
-                (filename.to_string().try_into()?, source)
-            }
-        };
-
-        let safe_name = sanitize_filename::sanitize(&key);
-        let dest = root.join(safe_name);
-
-        Ok(Self {
-            source,
-            dest,
-            max_size,
-        })
     }
 
     pub fn dest(&self) -> &AbsolutePath {

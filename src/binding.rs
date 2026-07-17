@@ -18,8 +18,8 @@
 //! Env context uses the same idea with an env var name as the
 //! destination, and an anonymous `@/path/.env` meaning a dotenv file.
 //!
-//! TOML additionally supports a structured form 
-//! 
+//! TOML additionally supports a structured form
+//!
 //! `{ dst = "...", template = "..." }` or `{ dst = "...", file = "..." }`.
 
 use crate::config::parsers::TryFromKv;
