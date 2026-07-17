@@ -1,6 +1,6 @@
+use crate::binding::EnvSecret;
 use crate::logging::LogLevel;
 use crate::provider::ProviderArgs;
-use crate::secrets::Secret;
 use clap::{Args, Subcommand};
 #[derive(Args, Debug)]
 pub struct ComposeArgs {
@@ -25,26 +25,26 @@ pub struct UpArgs {
         env = "LOCKET_ENV_FILE",
         value_name = "/path/to/.env",
         alias = "env_file",
-        value_delimiter = ',',
+        value_delimiter = '\n',
         hide_env_values = true,
         help_heading = None,
-        value_parser = crate::path::parse_secret_path,
+        value_parser = crate::binding::parse_env_file,
         action = clap::ArgAction::Append,
     )]
-    pub env_file: Vec<Secret>,
+    pub env_file: Vec<EnvSecret>,
 
     /// Environment variable overrides which may contain secret references
     #[arg(
         long,
         short = 'e',
         env = "LOCKET_ENV",
-        value_name = "KEY=VAL, KEY=@FILE or /path/to/.env",
-        value_delimiter = ',',
+        value_name = "KEY=VAL, KEY=@FILE or @/path/to/.env",
+        value_delimiter = '\n',
         hide_env_values = true,
         help_heading = None,
         action = clap::ArgAction::Append,
     )]
-    pub env: Vec<Secret>,
+    pub env: Vec<EnvSecret>,
 
     /// Inject variables with their exact names, without the provider service name prefix
     ///

@@ -20,10 +20,10 @@ use tracing::{debug, info, warn};
 /// A validated execution plan for injection. what the configured bindings
 /// materialize to at runtime, computed before injection
 ///
-/// Bindings lower into three classes: inline sources become literal files, 
+/// Bindings lower into three classes: inline sources become literal files,
 /// disk file sources become pinned files,
-/// and disk directory sources become registry mappings. 
-/// 
+/// and disk directory sources become registry mappings.
+///
 /// Construction validates the result, so an invalid plan cannot exist.
 struct InjectionPlan {
     literals: Vec<SecretFile>,

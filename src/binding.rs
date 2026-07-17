@@ -209,17 +209,11 @@ impl fmt::Display for FileDest {
 
 /// A destination in the environment namespace (`exec`, `compose`): a
 /// validated POSIX environment variable name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EnvKey(String);
 
 impl EnvKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Dest for EnvKey {
-    fn parse_dest(s: &str) -> Result<Self, BindingError> {
+    pub fn new(s: &str) -> Result<Self, BindingError> {
         if s.is_empty() {
             return Err(BindingError::EmptyDest);
         }
@@ -237,12 +231,46 @@ impl Dest for EnvKey {
         }
         Ok(EnvKey(s.to_string()))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Dest for EnvKey {
+    fn parse_dest(s: &str) -> Result<Self, BindingError> {
+        Self::new(s)
+    }
 }
 
 impl AsRef<str> for EnvKey {
     fn as_ref(&self) -> &str {
         &self.0
     }
+}
+
+/// Parses a bare path into an anonymous env binding.
+///
+/// This is the `--env-file` sugar: the flag itself declares the value is a
+/// dotenv file on disk, so no `@` sigil is required (one is tolerated).
+pub fn parse_env_file(s: &str) -> Result<EnvSecret, BindingError> {
+    let path = s.strip_prefix('@').unwrap_or(s);
+    if path.is_empty() {
+        return Err(BindingError::EmptySource);
+    }
+    Ok(Secret::anonymous(CanonicalPath::try_new(path)?))
+}
+
+/// Deserializes a list of bare dotenv paths into anonymous env bindings
+pub fn env_files<'de, D>(deserializer: D) -> Result<Vec<EnvSecret>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let paths = Vec::<String>::deserialize(deserializer)?;
+    paths
+        .iter()
+        .map(|p| parse_env_file(p).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 impl fmt::Display for EnvKey {

@@ -1,7 +1,8 @@
+use crate::binding::EnvSecret;
 use crate::logging::{Logger, LoggerArgs};
 use crate::process::{ProcessTimeout, ShellCommand};
 use crate::provider::{Provider, ProviderArgs};
-use crate::secrets::{Secret, SecretManagerArgs, SecretManagerConfig};
+use crate::secrets::{SecretManagerArgs, SecretManagerConfig};
 use crate::watch::DebounceDuration;
 use clap::Args;
 use locket_derive::LayeredConfig;
@@ -12,8 +13,8 @@ pub struct ExecConfig {
     pub cmd: ShellCommand,
     pub watch: bool,
     pub interactive: Option<bool>,
-    pub env_files: Vec<Secret>,
-    pub env_overrides: Vec<Secret>,
+    pub env_files: Vec<EnvSecret>,
+    pub env_overrides: Vec<EnvSecret>,
     pub manager: SecretManagerConfig,
     pub provider: Provider,
     pub timeout: ProcessTimeout,
@@ -55,14 +56,18 @@ pub struct ExecArgs {
         env = "LOCKET_ENV_FILE",
         value_name = "/path/to/.env",
         alias = "env-file",
-        value_delimiter = ',',
+        value_delimiter = '\n',
         hide_env_values = true,
         help_heading = None,
-        value_parser = crate::path::parse_secret_path,
+        value_parser = crate::binding::parse_env_file,
         action = clap::ArgAction::Append,
     )]
-    #[serde(alias = "env-file", default)]
-    pub env_files: Vec<Secret>,
+    #[serde(
+        alias = "env-file",
+        default,
+        deserialize_with = "crate::binding::env_files"
+    )]
+    pub env_files: Vec<EnvSecret>,
 
     /// Environment variable overrides which may contain secret references
     #[arg(
@@ -70,8 +75,8 @@ pub struct ExecArgs {
         alias = "env",
         short = 'e',
         env = "LOCKET_ENV",
-        value_name = "KEY=VAL, KEY=@FILE or /path/to/.env",
-        value_delimiter = ',',
+        value_name = "KEY=VAL, KEY=@FILE or @/path/to/.env",
+        value_delimiter = '\n',
         hide_env_values = true,
         alias = "env",
         help_heading = None,
@@ -92,7 +97,7 @@ pub struct ExecArgs {
         db_password = \"{{..}}\"
         api_key = \"{{..}}\"
     ")]
-    pub env_overrides: Vec<Secret>,
+    pub env_overrides: Vec<EnvSecret>,
 
     #[command(flatten)]
     #[serde(flatten)]

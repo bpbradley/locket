@@ -5,9 +5,10 @@
 //! fetches them, and constructs a `HashMap` translating references to boxed SecretStrings,
 //! which can be exposed by the caller for process injection.
 
-use crate::path::AbsolutePath;
+use crate::binding::{Binding, BindingError, EnvKey, EnvSecret, Source};
+use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::{SecretReference, SecretsProvider};
-use crate::secrets::{Secret, SecretError, SecretKey};
+use crate::secrets::SecretError;
 use crate::template::Template;
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
@@ -28,13 +29,16 @@ pub enum EnvError {
     #[error("dotenv parse error: {0}")]
     Parse(String),
 
+    #[error("binding error: {0}")]
+    Binding(#[from] BindingError),
+
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
 
 #[derive(Clone)]
 pub struct EnvManager {
-    secrets: Vec<Secret>,
+    secrets: Vec<EnvSecret>,
     provider: Arc<dyn SecretsProvider>,
 }
 
@@ -48,7 +52,7 @@ pub struct EnvManager {
 /// 5. Returning a fully resolved map of environment variables safe for injection.
 impl EnvManager {
     /// Create a new manager for a specific set of secret sources.
-    pub fn new(secrets: Vec<Secret>, provider: Arc<dyn SecretsProvider>) -> Self {
+    pub fn new(secrets: Vec<EnvSecret>, provider: Arc<dyn SecretsProvider>) -> Self {
         Self { secrets, provider }
     }
 
@@ -60,7 +64,7 @@ impl EnvManager {
     pub fn files(&self) -> Vec<AbsolutePath> {
         self.secrets
             .iter()
-            .filter_map(|s| s.source().path().map(|p| AbsolutePath::from(p.clone())))
+            .filter_map(|s| s.path().map(|p| AbsolutePath::from(p.clone())))
             .collect()
     }
 
@@ -81,31 +85,36 @@ impl EnvManager {
     ///
     /// # Errors
     /// Returns `EnvError` if file reading fails, parsing fails, or the provider encounters an error.
-    pub async fn resolve(&self) -> Result<HashMap<SecretKey, SecretString>, EnvError> {
+    pub async fn resolve(&self) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
         let secrets = self.secrets.clone();
         let map = tokio::task::spawn_blocking(move || {
-            let mut inner: HashMap<SecretKey, String> = HashMap::new();
-            for secret in secrets {
-                let content = secret.source().read().fetch()?;
-                let content = match content {
-                    Some(c) => c,
-                    None => continue,
-                };
-
-                match &secret {
-                    Secret::Anonymous(_) => {
+            let mut inner: HashMap<EnvKey, String> = HashMap::new();
+            for secret in &secrets {
+                match secret.binding() {
+                    Binding::Bound { dst, src } => {
+                        let value = match src {
+                            Source::Inline(template) => template.clone(),
+                            Source::Disk(path) => match read_optional(path)? {
+                                Some(content) => content,
+                                None => continue,
+                            },
+                        };
+                        inner.insert(dst.clone(), value);
+                    }
+                    Binding::Anonymous(path) => {
+                        let content = match read_optional(path)? {
+                            Some(c) => c,
+                            None => continue,
+                        };
                         let cursor = std::io::Cursor::new(content.as_bytes());
                         for item in dotenvy::from_read_iter(cursor) {
                             let (k, v) = item.map_err(|e| EnvError::Parse(e.to_string()))?;
-                            inner.insert(k.try_into()?, v);
+                            inner.insert(EnvKey::new(&k)?, v);
                         }
-                    }
-                    Secret::Named { key, .. } => {
-                        inner.insert(key.clone(), content.into_owned());
                     }
                 }
             }
-            Ok::<HashMap<SecretKey, String>, EnvError>(inner)
+            Ok::<HashMap<EnvKey, String>, EnvError>(inner)
         })
         .await??;
         let mut references = HashSet::new();
@@ -128,7 +137,7 @@ impl EnvManager {
         let ref_vec: Vec<SecretReference> = references.into_iter().collect();
         let secrets_map = self.provider.fetch_map(&ref_vec).await?;
 
-        let mut result: HashMap<SecretKey, SecretString> = HashMap::with_capacity(map.len());
+        let mut result: HashMap<EnvKey, SecretString> = HashMap::with_capacity(map.len());
 
         for (k, v) in map {
             let tpl = Template::parse(&v, &*self.provider);
@@ -151,8 +160,21 @@ impl EnvManager {
     }
 }
 
-fn wrap_all(map: HashMap<SecretKey, String>) -> HashMap<SecretKey, SecretString> {
+fn wrap_all(map: HashMap<EnvKey, String>) -> HashMap<EnvKey, SecretString> {
     map.into_iter()
         .map(|(k, v)| (k, SecretString::new(v.into())))
         .collect()
+}
+
+/// Reads a tracked file, treating a missing file as absent rather than an
+/// error so watch mode tolerates deletion between events.
+fn read_optional(path: &CanonicalPath) -> Result<Option<String>, EnvError> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(?path, "env source missing; its variables are omitted");
+            Ok(None)
+        }
+        Err(e) => Err(EnvError::Io(e)),
+    }
 }

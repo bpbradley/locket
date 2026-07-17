@@ -6,10 +6,10 @@
 //! and restarts the child process when relevant changes occur.
 
 use crate::{
+    binding::EnvKey,
     env::{EnvError, EnvManager},
     events::{EventHandler, FsEvent, HandlerError, wait_for_signal},
     path::AbsolutePath,
-    secrets::SecretKey,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -224,7 +224,7 @@ impl ProcessManager {
         }
     }
 
-    fn hash_env(map: &HashMap<SecretKey, secrecy::SecretString>) -> u64 {
+    fn hash_env(map: &HashMap<EnvKey, secrecy::SecretString>) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut keys: Vec<_> = map.keys().collect();
         keys.sort();
@@ -291,7 +291,7 @@ impl ProcessManager {
 
     async fn restart(
         &mut self,
-        env_map: &HashMap<SecretKey, secrecy::SecretString>,
+        env_map: &HashMap<EnvKey, secrecy::SecretString>,
     ) -> Result<(), ProcessError> {
         self.stop().await;
 

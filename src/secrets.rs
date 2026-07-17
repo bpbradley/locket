@@ -6,14 +6,11 @@
 //! It also handles the low-level "reading" mechanics via `SecretSource` and `SourceReader`,
 //! ensuring that file reads are memory-limited.
 
-use crate::config::parsers::TryFromKv;
 use crate::path::CanonicalPath;
 use crate::provider::ProviderError;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use thiserror::Error;
 
 pub mod config;
@@ -77,163 +74,6 @@ pub enum SecretError {
 
     #[error("file write error: {0}")]
     Write(#[from] crate::write::WriterError),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct SecretKey(String);
-
-impl TryFrom<String> for SecretKey {
-    type Error = SecretError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let trimmed = value.trim();
-
-        if trimmed.is_empty() {
-            return Err(SecretError::Parse("Secret key cannot be empty".to_string()));
-        }
-
-        if trimmed.contains('=') {
-            return Err(SecretError::Parse(
-                "Secret key cannot contain '=' character".to_string(),
-            ));
-        }
-
-        if trimmed.contains('\0') {
-            return Err(SecretError::Parse(
-                "Secret key cannot contain null bytes".to_string(),
-            ));
-        }
-
-        // Store the trimmed version
-        Ok(SecretKey(trimmed.to_string()))
-    }
-}
-
-impl AsRef<str> for SecretKey {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<SecretKey> for String {
-    fn from(val: SecretKey) -> Self {
-        val.0
-    }
-}
-
-impl From<&SecretKey> for String {
-    fn from(val: &SecretKey) -> Self {
-        val.0.clone()
-    }
-}
-
-/// The primitive definition of a secret, which is ultimately responsible for holding
-/// secret reference data.
-///
-/// It also holds additional context which indicates whether the secret is named (i.e.
-/// has an explicit key) or anonymous (no key, just a source).
-///
-/// The consumer of the secret is responsible for interpreting the use context.
-/// For example, in the SecretFileManager, anonymous secrets are treated the same as Named
-/// file backed secrets, except the key is derived from the file name.
-/// However in the EnvManager, anonymous secrets are treated as .env files.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-#[serde(try_from = "String")]
-pub enum Secret {
-    /// An anonymous secret source (e.g., a file path or string literal)
-    ///
-    /// The consumer decides how to handle the secret the context
-    ///
-    /// Input format: usually `"path/to/file"` or `"@path/to/file"`
-    Anonymous(SecretSource),
-
-    /// A named secret with an explicit key.
-    ///
-    /// Input format: `"KEY=VALUE"` or `"KEY=@path/to/file"`
-    Named {
-        key: SecretKey,
-        source: SecretSource,
-    },
-}
-
-impl Secret {
-    /// Creates a Named secret from a Key/Value pair string.
-    ///
-    /// If `val` starts with `@`, it is treated as a file path.
-    fn from_kv(key: String, val: String) -> Result<Self, SecretError> {
-        // If val starts with @, it's a file source. Otherwise, literal.
-        let source = if let Some(path) = val.strip_prefix('@') {
-            SecretSource::file(path)?
-        } else {
-            SecretSource::literal(&key, val)
-        };
-
-        Ok(Self::Named {
-            key: key.try_into()?,
-            source,
-        })
-    }
-
-    /// Creates an Anonymous secret from a file path.
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SecretError> {
-        let source = SecretSource::file(path)?;
-        Ok(Self::Anonymous(source))
-    }
-
-    /// Helper to batch convert a Map into Named secrets.
-    pub fn try_from_map(map: HashMap<String, String>) -> Result<Vec<Self>, SecretError> {
-        map.into_iter().map(|(k, v)| Self::from_kv(k, v)).collect()
-    }
-
-    /// Access the inner source definition.
-    pub fn source(&self) -> &SecretSource {
-        match self {
-            Secret::Anonymous(s) => s,
-            Secret::Named { source, .. } => source,
-        }
-    }
-}
-
-impl TryFromKv for Secret {
-    type Err = SecretError;
-    fn try_from_kv(key: String, val: String) -> Result<Self, SecretError> {
-        Self::from_kv(key, val)
-    }
-}
-
-impl TryFrom<String> for Secret {
-    type Error = SecretError;
-
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
-impl FromStr for Secret {
-    type Err = SecretError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // key=value form means Named secret
-        if let Some((key, val)) = s.split_once('=') {
-            let source = if let Some(path) = val.strip_prefix('@') {
-                SecretSource::file(path)?
-            } else {
-                SecretSource::literal(key, val)
-            };
-
-            return Ok(Self::Named {
-                key: key.to_string().try_into()?,
-                source,
-            });
-        }
-
-        // No `=` means Anonymous secret.
-        // This does mean file paths with `=` may not be parsed correctly.
-        // Strip explicit file indicator '@' if present, otherwise treat as path.
-        let path = s.strip_prefix('@').unwrap_or(s);
-        Ok(Self::Anonymous(SecretSource::file(path)?))
-    }
 }
 
 /// The origin of the secret template content.
