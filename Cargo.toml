@@ -42,7 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 notify = "8"
 tempfile = "3"
 thiserror = "2"
-walkdir = "2"
+walkdir = "3"
 secrecy = { version = "0.10.3", features = ["serde"] }
 sysexits = "0.13"
 async-trait = "0.1"
