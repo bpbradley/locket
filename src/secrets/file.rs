@@ -1,4 +1,5 @@
-use super::{MemSize, SecretError, SecretSource};
+use super::{MemSize, SecretError};
+use crate::binding::Source;
 use crate::path::{AbsolutePath, CanonicalPath};
 use std::borrow::Cow;
 use std::path::Path;
@@ -7,31 +8,24 @@ use std::path::Path;
 /// and is intended to be materialized to a specific destination path.
 #[derive(Debug, Clone)]
 pub struct SecretFile {
-    source: SecretSource,
+    source: Source,
     dest: AbsolutePath,
     max_size: MemSize,
 }
 
 impl SecretFile {
-    pub fn from_file(
-        src: CanonicalPath,
-        dest: AbsolutePath,
-        max_size: MemSize,
-    ) -> Result<Self, SecretError> {
-        Ok(Self {
-            source: SecretSource::File(src),
+    pub fn from_file(src: CanonicalPath, dest: AbsolutePath, max_size: MemSize) -> Self {
+        Self {
+            source: Source::Disk(src),
             dest,
             max_size,
-        })
+        }
     }
 
     /// A secret backed by inline template text, materialized at `dest`.
-    ///
-    /// The label identifies the binding in logs; the destination itself is
-    /// resolved by the caller, never derived from the label.
-    pub fn literal(label: String, template: String, dest: AbsolutePath) -> Self {
+    pub fn literal(template: String, dest: AbsolutePath) -> Self {
         Self {
-            source: SecretSource::literal(label, template),
+            source: Source::Inline(template),
             dest,
             max_size: MemSize::MAX,
         }
@@ -41,7 +35,7 @@ impl SecretFile {
         &self.dest
     }
 
-    pub fn source(&self) -> &SecretSource {
+    pub fn source(&self) -> &Source {
         &self.source
     }
 

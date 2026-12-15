@@ -13,7 +13,7 @@ Example:
 ```sh
 locket exec --provider bws --bws-token=file:/path/to/token \
     -e locket.env -e OVERRIDE={{ reference }}
-    --map ./tpl/config:/app/config \
+    --secret /app/config/=@./tpl/config/ \
     -- docker compose up -d
 ```
 
@@ -25,8 +25,7 @@ locket exec --provider bws --bws-token=file:/path/to/token \
 | `--interactive` | `LOCKET_EXEC_INTERACTIVE` |  | Run the command in interactive mode, attaching stdin/stdout/stderr.<br><br>If not specified, defaults to true in non-watch mode and false in watch mode. <br><br> **Choices:**<br>- `true`<br>- `false` |
 | `--env-files` | `LOCKET_ENV_FILE` |  | Files containing environment variables which may contain secret references |
 | `--env-overrides` | `LOCKET_ENV` |  | Environment variable overrides which may contain secret references |
-| `--map` | `SECRET_MAP` |  | Mapping of source paths to destination paths.<br><br>Maps sources (holding secret templates) to destination paths (where secrets are materialized) in the form `SRC:DST` or `SRC=DST`.<br><br>Multiple mappings can be provided, separated by commas, or supplied multiple times as arguments.<br><br>Example: `--map /templates:/run/secrets/app`<br><br>**CLI Default:** No mappings <br>**Docker Default:** `/templates:/run/secrets/locket` |
-| `--secrets` | `LOCKET_SECRETS` |  | Additional secret values specified as LABEL=SECRET_TEMPLATE<br><br>Multiple values can be provided, separated by commas. Or supplied multiple times as arguments.<br><br>Loading from file is supported via `LABEL=@/path/to/file`.<br><br>Example:<br><br>```sh --secret db_password={{op://..}} --secret api_key={{op://..}} ``` |
+| `--secrets` | `LOCKET_SECRETS` |  | Secret bindings in the form `[DEST=]SOURCE`<br><br>Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory on disk. DEST is a path relative to `--out`, or an absolute path. A trailing `/` marks a directory destination. Omitting DEST derives it from the source file name.<br><br>Repeat the flag for multiple bindings. Values provided via the environment variable are newline separated.<br><br>Example:<br><br>```sh --secret db_password={{op://..}} --secret db/db_password={{op://..}} --secret auth_key=@/templates/key.pem --secret /run/secrets/app/=@/templates/app/ --secret @/templates/secrets.yaml ``` |
 | `--user` | `LOCKET_FILE_OWNER` |  | Owner of the file/dir<br><br>Defaults to the running user/group. The running user must have write permissions on the directory to change the owner. |
 | `<cmd>` |  |  | Command to execute with secrets injected into environment<br><br>Must be the last argument(s), following a `--` separator.<br><br>Example: `locket exec -e locket.env -- docker compose up -d` |
 | `--watch` | `LOCKET_EXEC_WATCH` | `false` | Watch mode will monitor for changes to .env files and restart the command if changes are detected <br><br> **Choices:**<br>- `true`<br>- `false` |
@@ -118,32 +117,25 @@ env-files = []
 # 
 env-overrides = []
 
-# Mapping of source paths to destination paths
+# Secret bindings in the form `[DEST=]SOURCE`
 # 
-# TOML syntax supports list of strings or map form:
-# List form:
-# map = ["/templates:/run/secrets/app", "/config:/run/secrets/config"]
+# TOML syntax supports string list, table, or structured forms:
+# List form (CLI grammar):
+# secrets = ["db_password={{..}}", "app/=@/templates/app/"]
 # 
-# Map form:
-# [map]
-# source = "/templates"
-# destination = "/run/secrets/app"
-# [map]
-# source = "/config"
-# destination = "/run/secrets/config"
-# 
-map = []
-
-# Additional secret values specified as LABEL=SECRET_TEMPLATE
-# 
-# TOML syntax supports list of strings or map form:
-# List form:
-# secrets = ["db_password={{..}}", "api_key={{..}}"]
-# 
-# Map form:
+# Table form:
 # [secrets]
 # db_password = "{{..}}"
-# api_key = "{{..}}"
+# "db/db_password" = "{{..}}"
+# 
+# Structured form:
+# [[secrets]]
+# dst = "db/db_password"
+# template = "{{..}}"
+# 
+# [[secrets]]
+# dst = "/run/secrets/app/"
+# file = "/templates/app"
 # 
 secrets = []
 

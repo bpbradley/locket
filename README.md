@@ -9,6 +9,7 @@
 
 1. [Overview](#overview)
 1. [Supported Providers](#providers)
+1. [Secret Bindings](./docs/BINDINGS.md)
 1. [Full Configuration](./docs/CONFIGURATION.md)
 1. [Roadmap](#roadmap)
 
@@ -42,7 +43,7 @@ In sidecar mode, locket runs as a separate container alongside your application 
 1. Adjust your config files to carry *secret references* instead of raw sensitive data, which are safe to commit directly to revision control (i.e `{{ op://vault/keys/privatekey?ssh-format=openssh }}`)
 1. Configure locket to use your secrets provider, or just use the docker image tag for your provider.
 1. Mount your templates containing secret references for locket to read, i.e. `./templates:/templates:ro`, and mount an output directory for the secrets to be placed (usually a named tmpfs volume, or some secure location) `secrets-store:/run/secrets/locket`
-1. Finally, map the template->output for each required mapping. You can map arbitrarily many directories->directories or files->files. `--map /templates:/run/secrets/locket`
+1. Finally, bind your templates to outputs. A binding is `DEST=SOURCE`, where `@` marks a disk source: `--secret /run/secrets/locket/=@/templates/` routes a whole directory, `--secret db/db_pass={{ op://vault/db/pass }}` materializes an inline reference at a chosen path. See [docs/BINDINGS.md](./docs/BINDINGS.md) for the full grammar.
 
 Your secrets will all be injected according to the provided configuration, and any dependant applications will have materialized secrets available.
 
@@ -64,7 +65,7 @@ services:
     command:
         - "--provider=op-connect"
         - "--op-token=file:/run/secrets/op_token"
-        - "--map=/templates:/run/secrets/locket" # Supports multiple maps, if needed.
+        - "--secret=/run/secrets/locket/=@/templates/" # Route a whole directory of templates
         - "--secret=db_pass={{ op://vault/db/pass }}"
         - "--secret=db_host={{ op://vault/db/host }}"
         - "--secret=key={{ op://vault/keys/privatekey?ssh-format=openssh }}"
@@ -130,6 +131,41 @@ volumes:
       o: uid=1000,gid=1000,mode=700
 ```
 
+### Per-service isolation
+
+Because a binding can target any path, one locket sidecar can feed multiple
+services with least privilege: each service mounts only its own slice of the
+output directory. Newline-separated bindings via `LOCKET_SECRETS` keep the
+whole configuration in one readable block.
+
+```yaml
+services:
+  locket:
+    image: ghcr.io/bpbradley/locket:bao
+    environment:
+      LOCKET_SECRETS: |-
+        db/db_pass={{ bao://stacks/myapp/db_pass }}
+        app/db_pass={{ bao://stacks/myapp/db_pass }}
+        app/app_pass={{ bao://stacks/myapp/app_pass }}
+    volumes:
+      - db-secrets:/run/secrets/locket/db
+      - app-secrets:/run/secrets/locket/app
+  db:
+    volumes:
+      - db-secrets:/run/secrets:ro   # sees only db_pass
+  app:
+    volumes:
+      - app-secrets:/run/secrets:ro  # sees db_pass and app_pass
+
+volumes:
+  db-secrets:
+    driver: local
+    driver_opts: { type: tmpfs, device: tmpfs }
+  app-secrets:
+    driver: local
+    driver_opts: { type: tmpfs, device: tmpfs }
+```
+
 ## Provider mode
 
  locket can be installed as a docker CLI plugin, and be used as a [Docker Compose provider service](https://docs.docker.com/compose/how-tos/provider-services/). In this mode, locket manages the `compose up` lifecycle. Every time `docker compose up` is called, `locket compose up` is first called by Docker, where locket will take provided secret references and set them as environment variables in the dependent container.
@@ -147,7 +183,7 @@ services:
         provider: op-connect
         connect-token: file:/etc/connect/token
         connect-host: $OP_CONNECT_HOST
-        secrets:
+        env:
           - "secret1={{ op://Mordin/SecretPassword/Test Section/text }}"
           - "secret2={{ op://Mordin/SecretPassword/Test Section/date }}"
   demo:
@@ -217,8 +253,8 @@ Simply wrap your command with `locket exec`. You can supply secrets via individu
 locket exec \
     --provider bws \
     --bws-token file:/path/to/token \
-    --env .env \
-    --env .env.override \
+    --env-file .env \
+    --env-file .env.override \
     --env MY_SECRET={{reference}}\
     -- docker compose up -d
 ```
@@ -309,7 +345,7 @@ services:
         command:
             - "sh"
             - "-c"
-            - "cat /run/secrets/locket/template && echo && sleep 30"
+            - "cat /run/secrets/locket/demo && echo && sleep 30"
         volumes:
             - locket-volume:/run/secrets/locket:ro
 volumes:
@@ -321,14 +357,14 @@ volumes:
             op-token: file:/etc/locket/tokens/op
             user: 1000:1000 # Make sure the container has permissions to access the volume
             mode: 0700 # Sets permissions for the mounted tmpfs volume on the host
-            secret.template: "{{ op://Mordin/TestKey/private key }}"
+            secret.demo: "{{ op://Mordin/TestKey/private key }}"
 ```
 
 ### Limitations
 
 #### File-Based Templates
 
-While locket generally supports loading templates from files (e.g., `-o secret.config="/path/to/template.yaml"`), this is not going to be easy to leverage when running as a managed Docker Plugin (`docker plugin install ...`)
+While locket generally supports loading templates from files (e.g., `-o secret.config="@/path/to/template.yaml"`), this is not going to be easy to leverage when running as a managed Docker Plugin (`docker plugin install ...`)
 
 Managed plugins run in an isolated rootfs and do not have access to the host filesystem. Therefore, they cannot read template files residing on the host without placing the files somewhere the plugin can access them, (such as `/etc/locket` if following the recommended installation).
 
@@ -395,7 +431,7 @@ services:
     secrets:
       - op_token
     command:
-      - "--map=/templates:/run/secrets/locket"
+      - "--secret=/run/secrets/locket/=@/templates/"
       - "--mode=watch"
     volumes:
       - ./templates:/templates:ro

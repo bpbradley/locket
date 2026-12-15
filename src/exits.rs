@@ -31,7 +31,6 @@ impl LocketExitCode {
                 SecretError::SourceMissing(_) => sysexits::ExitCode::NoInput.into(),
                 SecretError::Loop { .. } => sysexits::ExitCode::Usage.into(),
                 SecretError::Destructive { .. } => sysexits::ExitCode::Usage.into(),
-                SecretError::NoParent(_) => sysexits::ExitCode::IoErr.into(),
                 SecretError::Parse(_) => sysexits::ExitCode::DataErr.into(),
                 SecretError::Write(_) => sysexits::ExitCode::IoErr.into(),
             },
@@ -79,7 +78,6 @@ impl LocketExitCode {
 
             #[cfg(any(feature = "exec", feature = "compose"))]
             LocketError::Env(e) => match e {
-                locket::env::EnvError::Io(_) => sysexits::ExitCode::IoErr.into(),
                 locket::env::EnvError::Secret(_) => sysexits::ExitCode::Config.into(),
                 locket::env::EnvError::Provider(_) => sysexits::ExitCode::Unavailable.into(),
                 locket::env::EnvError::Parse(_) => sysexits::ExitCode::DataErr.into(),

@@ -5,9 +5,10 @@
 //! fetches them, and constructs a `HashMap` translating references to boxed SecretStrings,
 //! which can be exposed by the caller for process injection.
 
-use crate::binding::{Binding, BindingError, EnvKey, EnvSecret, Source};
-use crate::path::{AbsolutePath, CanonicalPath};
+use crate::binding::{Binding, BindingError, EnvKey, EnvSecret, SourceReader};
+use crate::path::AbsolutePath;
 use crate::provider::{SecretReference, SecretsProvider};
+use crate::secrets::MemSize;
 use crate::secrets::SecretError;
 use crate::template::Template;
 use secrecy::{ExposeSecret, SecretString};
@@ -17,9 +18,6 @@ use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-
     #[error("secret error: {0}")]
     Secret(#[from] SecretError),
 
@@ -40,6 +38,7 @@ pub enum EnvError {
 pub struct EnvManager {
     secrets: Vec<EnvSecret>,
     provider: Arc<dyn SecretsProvider>,
+    limit: MemSize,
 }
 
 /// Manages the resolution of secrets for process environments.
@@ -53,7 +52,17 @@ pub struct EnvManager {
 impl EnvManager {
     /// Create a new manager for a specific set of secret sources.
     pub fn new(secrets: Vec<EnvSecret>, provider: Arc<dyn SecretsProvider>) -> Self {
-        Self { secrets, provider }
+        Self {
+            secrets,
+            provider,
+            limit: MemSize::MAX,
+        }
+    }
+
+    /// Bound the size of file-backed sources.
+    pub fn with_limit(mut self, limit: MemSize) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// Returns a list of all file paths tracked by this manager.
@@ -87,24 +96,28 @@ impl EnvManager {
     /// Returns `EnvError` if file reading fails, parsing fails, or the provider encounters an error.
     pub async fn resolve(&self) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
         let secrets = self.secrets.clone();
+        let limit = self.limit;
         let map = tokio::task::spawn_blocking(move || {
             let mut inner: HashMap<EnvKey, String> = HashMap::new();
             for secret in &secrets {
                 match secret.binding() {
                     Binding::Bound { dst, src } => {
-                        let value = match src {
-                            Source::Inline(template) => template.clone(),
-                            Source::Disk(path) => match read_optional(path)? {
-                                Some(content) => content,
-                                None => continue,
-                            },
+                        let value = match src.read().limit(limit).fetch()? {
+                            Some(content) => content.into_owned(),
+                            None => {
+                                missing(secret);
+                                continue;
+                            }
                         };
                         inner.insert(dst.clone(), value);
                     }
                     Binding::Anonymous(path) => {
-                        let content = match read_optional(path)? {
+                        let content = match SourceReader::disk(path).limit(limit).fetch()? {
                             Some(c) => c,
-                            None => continue,
+                            None => {
+                                missing(secret);
+                                continue;
+                            }
                         };
                         let cursor = std::io::Cursor::new(content.as_bytes());
                         for item in dotenvy::from_read_iter(cursor) {
@@ -166,15 +179,6 @@ fn wrap_all(map: HashMap<EnvKey, String>) -> HashMap<EnvKey, SecretString> {
         .collect()
 }
 
-/// Reads a tracked file, treating a missing file as absent rather than an
-/// error so watch mode tolerates deletion between events.
-fn read_optional(path: &CanonicalPath) -> Result<Option<String>, EnvError> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(?path, "env source missing; its variables are omitted");
-            Ok(None)
-        }
-        Err(e) => Err(EnvError::Io(e)),
-    }
+fn missing(secret: &EnvSecret) {
+    tracing::warn!(source = %secret, "env source missing; its variables are omitted");
 }

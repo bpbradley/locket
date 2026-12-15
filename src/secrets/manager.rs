@@ -58,11 +58,8 @@ impl InjectionPlan {
             match secret.binding() {
                 Binding::Bound { dst, src } => match src {
                     Source::Inline(template) => {
-                        plan.literals.push(SecretFile::literal(
-                            dst.to_string(),
-                            template.clone(),
-                            dst.resolve(out),
-                        ));
+                        plan.literals
+                            .push(SecretFile::literal(template.clone(), dst.resolve(out)));
                     }
                     Source::Disk(path) if path.is_dir() => {
                         plan.mappings
@@ -74,7 +71,7 @@ impl InjectionPlan {
                             DestKind::Dir => dst.resolve(out).join(derive_filename(path)?),
                         };
                         plan.pinned
-                            .push(SecretFile::from_file(path.clone(), dest, max_file_size)?);
+                            .push(SecretFile::from_file(path.clone(), dest, max_file_size));
                     }
                 },
                 Binding::Anonymous(path) => {
@@ -84,7 +81,7 @@ impl InjectionPlan {
                     } else {
                         let dest = out.join(derive_filename(path)?);
                         plan.pinned
-                            .push(SecretFile::from_file(path.clone(), dest, max_file_size)?);
+                            .push(SecretFile::from_file(path.clone(), dest, max_file_size));
                     }
                 }
             }

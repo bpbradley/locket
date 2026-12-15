@@ -12,9 +12,9 @@ This provider is based on the [Bitwarden Secrets Manager](https://bitwarden.com/
 ```sh
 locket inject --provider bws --bws-token=file:/path/to/token
     --out /run/secrets/locket
-    --secret=/path/to/secrets.yaml
+    --secret=@/path/to/secrets.yaml
     --secret=auth_key=@key.pem
-    --map ./tpl:/run/secrets/locket/mapped
+    --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 ## Example `locket inject` Configuration

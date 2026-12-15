@@ -26,7 +26,8 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
     // Initialize managers / secrets
     let mut env_secrets = config.env_overrides;
     env_secrets.extend(config.env_files);
-    let env_manager = EnvManager::new(env_secrets, provider.clone());
+    let env_manager =
+        EnvManager::new(env_secrets, provider.clone()).with_limit(config.manager.max_file_size);
 
     let interactive = config.interactive.unwrap_or(!config.watch);
     let command = config.cmd;

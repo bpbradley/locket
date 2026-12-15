@@ -1,16 +1,12 @@
-//! Core primitives for secret management and definition.
+//! Secret file management: errors, size limits, and the injection managers.
 //!
-//! This module defines the `Secret` type, which abstracts over the source of a secret
-//! (i.e literal string, file path) and its identification (named vs. anonymous).
-//!
-//! It also handles the low-level "reading" mechanics via `SecretSource` and `SourceReader`,
-//! ensuring that file reads are memory-limited.
+//! The configuration surface for secrets lives in [`crate::binding`]; this
+//! module owns what happens after parsing: lowering bindings into runtime
+//! artifacts and materializing them.
 
-use crate::path::CanonicalPath;
 use crate::provider::ProviderError;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod config;
@@ -66,111 +62,11 @@ pub enum SecretError {
     #[error("source {src:?} is inside destination {dst:?}")]
     Destructive { src: PathBuf, dst: PathBuf },
 
-    #[error("dst has no parent: {0}")]
-    NoParent(PathBuf),
-
     #[error("parse error: {0}")]
     Parse(String),
 
     #[error("file write error: {0}")]
     Write(#[from] crate::write::WriterError),
-}
-
-/// The origin of the secret template content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SecretSource {
-    /// Template loaded from a file path on disk.
-    File(CanonicalPath),
-    /// Template provided as a raw string literal.
-    Literal {
-        label: Option<String>,
-        template: String,
-    },
-}
-
-impl SecretSource {
-    /// Create a source from a file path.
-    ///
-    /// # Errors
-    /// Returns error if the path cannot be canonicalized (does not exist).
-    pub fn file(path: impl AsRef<Path>) -> Result<Self, SecretError> {
-        Ok(Self::File(CanonicalPath::try_new(path)?))
-    }
-
-    /// Create a source from a string literal.
-    pub fn literal(label: impl Into<String>, text: impl Into<String>) -> Self {
-        Self::Literal {
-            label: Some(label.into()),
-            template: text.into(),
-        }
-    }
-
-    /// Returns a reader to fetch the content.
-    pub fn read(&self) -> SourceReader<'_> {
-        SourceReader {
-            source: self,
-            max_size: MemSize::MAX,
-        }
-    }
-
-    /// Returns a label describing the source.
-    pub fn label(&self) -> Cow<'_, str> {
-        match self {
-            Self::File(p) => p.to_string_lossy(),
-            Self::Literal { label, .. } => {
-                Cow::Borrowed(label.as_deref().unwrap_or("inline-value"))
-            }
-        }
-    }
-
-    /// If the source is a file, returns its path.
-    pub fn path(&self) -> Option<&CanonicalPath> {
-        match self {
-            SecretSource::File(p) => Some(p),
-            SecretSource::Literal { .. } => None,
-        }
-    }
-}
-
-/// Reader for fetching secret source content.
-pub struct SourceReader<'a> {
-    source: &'a SecretSource,
-    max_size: MemSize,
-}
-
-impl<'a> SourceReader<'a> {
-    /// Apply a maximum size limit (in bytes) to the read operation.
-    /// Because the reader buffers the entire source into memory, this may be necessary for consumers
-    /// to avoid excessive memory usage.
-    pub fn limit(mut self, size: MemSize) -> Self {
-        self.max_size = size;
-        self
-    }
-
-    /// Fetches the content.
-    ///
-    /// # Errors
-    /// Returns `SecretError::SourceTooLarge` if the file exceeds the configured limit.
-    pub fn fetch(self) -> Result<Option<Cow<'a, str>>, SecretError> {
-        match self.source {
-            SecretSource::File(path) => match std::fs::metadata(path) {
-                Ok(meta) => {
-                    if meta.len() > self.max_size.bytes {
-                        return Err(SecretError::SourceTooLarge {
-                            path: path.to_path_buf(),
-                            size: meta.len(),
-                            limit: self.max_size.bytes,
-                        });
-                    }
-                    let c = std::fs::read_to_string(path).map_err(SecretError::Io)?;
-                    Ok(Some(Cow::Owned(c)))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(SecretError::Io(e)),
-            },
-            SecretSource::Literal { template, .. } => Ok(Some(Cow::Borrowed(template))),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]

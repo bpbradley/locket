@@ -24,8 +24,9 @@
 
 use crate::config::parsers::TryFromKv;
 use crate::path::{AbsolutePath, CanonicalPath, RelPath};
-use crate::secrets::SecretError;
+use crate::secrets::{MemSize, SecretError};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
@@ -85,6 +86,83 @@ impl Source {
         match self {
             Self::Disk(p) => Some(p),
             Self::Inline(_) => None,
+        }
+    }
+
+    /// Returns a reader to fetch the content.
+    pub fn read(&self) -> SourceReader<'_> {
+        match self {
+            Self::Disk(path) => SourceReader::disk(path),
+            Self::Inline(template) => SourceReader {
+                source: SourceRef::Inline(template),
+                max_size: MemSize::MAX,
+            },
+        }
+    }
+
+    /// A short identifier for logs.
+    pub fn label(&self) -> Cow<'_, str> {
+        match self {
+            Self::Disk(path) => path.to_string_lossy(),
+            Self::Inline(_) => Cow::Borrowed("inline"),
+        }
+    }
+}
+
+/// Reader for fetching source content.
+pub struct SourceReader<'a> {
+    source: SourceRef<'a>,
+    max_size: MemSize,
+}
+
+enum SourceRef<'a> {
+    Disk(&'a CanonicalPath),
+    Inline(&'a str),
+}
+
+impl<'a> SourceReader<'a> {
+    /// A reader over a bare disk path, for callers holding a
+    /// [`CanonicalPath`] rather than a [`Source`] (anonymous bindings).
+    pub fn disk(path: &'a CanonicalPath) -> Self {
+        Self {
+            source: SourceRef::Disk(path),
+            max_size: MemSize::MAX,
+        }
+    }
+
+    /// Apply a maximum size limit (in bytes) to the read operation.
+    /// The reader buffers the entire source into memory, so consumers may
+    /// need this to bound memory usage.
+    pub fn limit(mut self, size: MemSize) -> Self {
+        self.max_size = size;
+        self
+    }
+
+    /// Fetches the content. A missing disk source yields `Ok(None)`: the
+    /// path existed at parse time, so absence here means it was removed at
+    /// runtime, which watch-mode callers tolerate.
+    ///
+    /// # Errors
+    /// Returns `SecretError::SourceTooLarge` if the file exceeds the
+    /// configured limit.
+    pub fn fetch(self) -> Result<Option<Cow<'a, str>>, SecretError> {
+        match self.source {
+            SourceRef::Disk(path) => match std::fs::metadata(path) {
+                Ok(meta) => {
+                    if meta.len() > self.max_size.bytes {
+                        return Err(SecretError::SourceTooLarge {
+                            path: path.to_path_buf(),
+                            size: meta.len(),
+                            limit: self.max_size.bytes,
+                        });
+                    }
+                    let content = std::fs::read_to_string(path).map_err(SecretError::Io)?;
+                    Ok(Some(Cow::Owned(content)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(SecretError::Io(e)),
+            },
+            SourceRef::Inline(template) => Ok(Some(Cow::Borrowed(template))),
         }
     }
 }

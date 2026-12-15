@@ -27,9 +27,9 @@ locket inject --provider op \
   --op-token file:/path/to/token \
   --out /run/secrets/locket \
   --secret name={{op://Vault/Secret/Section/Item}} \
-  --secret /path/to/secrets.yaml \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 # Example `locket inject` Configuration

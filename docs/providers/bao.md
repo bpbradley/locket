@@ -80,9 +80,9 @@ locket inject --provider bao \
   --bao-secret-id file:/path/to/secret-id \
   --out /run/secrets/locket \
   --secret "name={{bao://secret/app/prod/db-password}}" \
-  --secret /path/to/secrets.yaml \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 ## Example Sidecar Configuration

@@ -3,8 +3,9 @@
 //! This module defines the `SecretFileRegistry`, which maintains
 //! a mapping of secret source files to their intended output destinations
 //! based on configured path mappings and `SecretFile` definitions.
+use crate::binding::Source;
 use crate::path::{AbsolutePath, CanonicalPath};
-use crate::secrets::{MemSize, SecretError, SecretSource, file::SecretFile};
+use crate::secrets::{MemSize, SecretError, file::SecretFile};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -73,8 +74,8 @@ impl SecretFileRegistry {
         let mut pinned = HashMap::new();
 
         for s in secrets {
-            if let SecretSource::File(p) = s.source() {
-                // TODO: SecretSource should ideally carry the logical AbsolutePath
+            if let Source::Disk(p) = s.source() {
+                // TODO: Source should ideally carry the logical AbsolutePath
                 // to support pinning symlinks correctly. For now, we use the
                 // canonical path as the key.
                 pinned.insert(AbsolutePath::from(p.clone()), s);
@@ -169,7 +170,7 @@ impl SecretFileRegistry {
                 Err(e) => return Err(e),
             };
 
-            let file = SecretFile::from_file(src_canon.clone(), dest, self.max_file_size)?;
+            let file = SecretFile::from_file(src_canon.clone(), dest, self.max_file_size);
 
             let entry = RegistryEntry {
                 file: file.clone(),
@@ -286,17 +287,8 @@ impl SecretFileRegistry {
                     }
                 };
 
-                match SecretFile::from_file(src_canon, new_d, self.max_file_size) {
-                    Ok(new_file) => {
-                        entry.file = new_file;
-                        self.files.insert(new_k, entry);
-                    }
-                    Err(e) => {
-                        warn!("Failed to rebase file entry {:?}: {}", new_k, e);
-                        // continue even on error to attempt to reach a consistent state,
-                        // rather than aborting halfway through a commit.
-                    }
-                }
+                entry.file = SecretFile::from_file(src_canon, new_d, self.max_file_size);
+                self.files.insert(new_k, entry);
             }
         }
 
@@ -420,7 +412,7 @@ mod tests {
 
         // Check that the removed file is indeed f_a
         // We check the source because SecretFile stores canonical paths
-        if let crate::secrets::SecretSource::File(p) = removed[0].source() {
+        if let Source::Disk(p) = removed[0].source() {
             assert_eq!(p, &f_a.canonicalize().unwrap());
         }
 
