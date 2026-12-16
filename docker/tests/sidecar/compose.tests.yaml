@@ -126,10 +126,11 @@ services:
         volumes:
             - ./secrets/bao:/templates:ro
             - out-bao:/run/secrets/locket
+        environment:
+            BAO_URL: $BAO_URL
         command:
             - "--log-level=debug"
             - "--bao-role-id=locket"
-            - "--bao-url=http://172.17.0.1:8200"
             - "--bao-secret-id=file:/run/secrets/bao_secret_id"
             - "--secret=/run/secrets/locket/config/=@/templates/config/"
             - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"

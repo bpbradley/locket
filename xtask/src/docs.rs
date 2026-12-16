@@ -212,7 +212,10 @@ where
             if let Some(doc) = docs {
                 // Split each line, trim, and add comment prefix
                 for line in doc.lines() {
-                    writeln!(writer, "# {}", line.trim())?;
+                    match line.trim() {
+                        "" => writeln!(writer, "#")?,
+                        text => writeln!(writer, "# {text}")?,
+                    }
                 }
             }
 

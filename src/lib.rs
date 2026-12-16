@@ -29,6 +29,8 @@ pub mod process;
 pub mod provider;
 pub mod secrets;
 pub mod template;
+#[cfg(test)]
+mod testing;
 #[cfg(feature = "volume")]
 #[cfg(target_os = "linux")]
 pub mod volume;

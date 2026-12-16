@@ -63,7 +63,7 @@ services:
       - ALL
     # Configurations can be supplied via command like below, or via env variables.
     command:
-        - "--provider=op-connect"
+        - "--provider=op"
         - "--op-token=file:/run/secrets/op_token"
         - "--secret=/run/secrets/locket/=@/templates/" # Route a whole directory of templates
         - "--secret=db_pass={{ op://vault/db/pass }}"
@@ -143,10 +143,15 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket:bao
     environment:
+      BAO_URL: https://openbao.example.com
+      BAO_ROLE_ID: 00000000-0000-0000-0000-000000000000
+      BAO_SECRET_ID: file:/run/secrets/bao_secret_id
       LOCKET_SECRETS: |-
         db/db_pass={{ bao://stacks/myapp/db_pass }}
         app/db_pass={{ bao://stacks/myapp/db_pass }}
         app/app_pass={{ bao://stacks/myapp/app_pass }}
+    secrets:
+      - bao_secret_id
     volumes:
       - db-secrets:/run/secrets/locket/db
       - app-secrets:/run/secrets/locket/app
@@ -156,6 +161,10 @@ services:
   app:
     volumes:
       - app-secrets:/run/secrets:ro  # sees db_pass and app_pass
+
+secrets:
+  bao_secret_id:
+    file: /etc/tokens/bao
 
 volumes:
   db-secrets:
@@ -255,7 +264,7 @@ locket exec \
     --bws-token file:/path/to/token \
     --env-file .env \
     --env-file .env.override \
-    --env MY_SECRET={{reference}}\
+    --env "MY_SECRET={{ reference }}" \
     -- docker compose up -d
 ```
 Now, any provided env variables will be available to docker, so your compose can
@@ -267,7 +276,7 @@ reference `$MY_SECRET` for example, and it will have the resolved secret availab
 locket exec \
   --provider bws \
   --bws-token file:/etc/tokens/bws \
-  -e MY_SECRET={{3832b656-a93b-45ad-bdfa-b267016802c3}} \
+  -e "MY_SECRET={{ 3832b656-a93b-45ad-bdfa-b267016802c3 }}" \
   -- python3
 
 2025-12-14T19:29:10.126886Z  INFO Starting locket v0.14.0 `exec` service 
@@ -427,7 +436,7 @@ services:
     container_name: locket
     user: "65532:65532" 
     environment:
-      OP_SERVICE_ACCOUNT_TOKEN_FILE: /run/secrets/op_token
+      OP_SERVICE_ACCOUNT_TOKEN: file:/run/secrets/op_token
     secrets:
       - op_token
     command:

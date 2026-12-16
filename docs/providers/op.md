@@ -26,7 +26,7 @@ The [1password connect provider](./connect.md) remains available if you prefer a
 locket inject --provider op \
   --op-token file:/path/to/token \
   --out /run/secrets/locket \
-  --secret name={{op://Vault/Secret/Section/Item}} \
+  --secret "name={{ op://Vault/Secret/Section/Item }}" \
   --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
   --secret /run/secrets/locket/mapped/=@./tpl/

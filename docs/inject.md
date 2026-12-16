@@ -10,14 +10,21 @@ Inject secrets from secret references into files and directories.
 Example:
 
 ```sh
-locket inject --provider bws --bws-token=file:/path/to/token \ # Select the BWS provider
-    --out /run/secrets/locket \ # Default output directory
-    --secret=db_pass={{bws://..}} \ # An inline secret, placed in `/run/secrets/locket/db_pass`
-    --secret=db/db_pass={{bws://..}} \ # An inline secret, placed in `/run/secrets/locket/db/db_pass`
-    --secret=auth_key=@key.pem \ # A file-backed secret, placed in `/run/secrets/locket/auth_key`
-    --secret=@/path/to/secrets.yaml \ # An anonymous secret file, placed in `/run/secrets/locket/secrets.yaml`
-    --secret=/run/secrets/locket/mapped/=@./tpl/ \ # Maps all templates in `./tpl/` to secrets in `/run/secrets/locket/mapped`
+locket inject --provider op --op-token file:/path/to/token \
+    --out /run/secrets/locket \
+    --secret "db_pass={{ op://vault/db/password }}" \
+    --secret "db/db_pass={{ op://vault/db/password }}" \
+    --secret auth_key=@key.pem \
+    --secret @/path/to/secrets.yaml \
+    --secret /run/secrets/locket/mapped/=@./tpl/
 ```
+
+With `--out /run/secrets/locket`, this writes:
+
+- `db_pass` and `db/db_pass` from inline templates
+- `auth_key` from the template file `key.pem`
+- `secrets.yaml`, named after its template file
+- every template under `./tpl/` into `mapped/`
 
 ### Options
 
@@ -25,7 +32,7 @@ locket inject --provider bws --bws-token=file:/path/to/token \ # Select the BWS 
 | :--- | :--- | :--- | :--- |
 | `--config` | `LOCKET_CONFIG` |  | Path to configuration files<br><br>Can be specified multiple times to layer multiple files. Each file is loaded in the order specified, with later files overriding earlier ones. |
 | `--status-file` | `LOCKET_STATUS_FILE` |  | Status file path used for healthchecks.<br><br>If not provided, no status file is created.<br><br>**Docker Default:** `/dev/shm/locket/ready` |
-| `--secrets` | `LOCKET_SECRETS` |  | Secret bindings in the form `[DEST=]SOURCE`<br><br>Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory on disk. DEST is a path relative to `--out`, or an absolute path. A trailing `/` marks a directory destination. Omitting DEST derives it from the source file name.<br><br>Repeat the flag for multiple bindings. Values provided via the environment variable are newline separated.<br><br>Example:<br><br>```sh --secret db_password={{op://..}} --secret db/db_password={{op://..}} --secret auth_key=@/templates/key.pem --secret /run/secrets/app/=@/templates/app/ --secret @/templates/secrets.yaml ``` |
+| `--secrets` | `LOCKET_SECRETS` |  | Secret bindings in the form `[DEST=]SOURCE`<br><br>Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory on disk. DEST is a path relative to `--out`, or an absolute path. A trailing `/` marks a directory destination. Omitting DEST derives it from the source file name.<br><br>Repeat the flag for multiple bindings. Values provided via the environment variable are newline separated.<br><br>Example:<br><br>```sh --secret "db_password={{ op://.. }}" --secret "db/db_password={{ op://.. }}" --secret auth_key=@/templates/key.pem --secret /run/secrets/app/=@/templates/app/ --secret @/templates/secrets.yaml ``` |
 | `--user` | `LOCKET_FILE_OWNER` |  | Owner of the file/dir<br><br>Defaults to the running user/group. The running user must have write permissions on the directory to change the owner. |
 | `--mode` | `LOCKET_INJECT_MODE` | `one-shot` | Mode of operation <br><br> **Choices:**<br>- `one-shot`: **Default** Materialize all secrets once and exit<br>- `watch`: **Docker Default** Watch for changes on templates and reinject<br>- `park`: Inject once and then park to keep the process alive |
 | `--out` | `DEFAULT_SECRET_DIR` | `/run/secrets/locket` | Directory where secret values (literals) are materialized |
@@ -100,25 +107,25 @@ mode = "one-shot"
 # status-file = ...
 
 # Secret bindings in the form `[DEST=]SOURCE`
-# 
+#
 # TOML syntax supports string list, table, or structured forms:
 # List form (CLI grammar):
 # secrets = ["db_password={{..}}", "app/=@/templates/app/"]
-# 
+#
 # Table form:
 # [secrets]
 # db_password = "{{..}}"
 # "db/db_password" = "{{..}}"
-# 
+#
 # Structured form:
 # [[secrets]]
 # dst = "db/db_password"
 # template = "{{..}}"
-# 
+#
 # [[secrets]]
 # dst = "/run/secrets/app/"
 # file = "/templates/app"
-# 
+#
 secrets = []
 
 # Directory where secret values (literals) are materialized

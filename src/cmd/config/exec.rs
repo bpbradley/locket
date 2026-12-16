@@ -136,7 +136,7 @@ pub struct ExecArgs {
     ///
     /// Must be the last argument(s), following a `--` separator.
     ///
-    /// Example: `locket exec -e locket.env -- docker compose up -d`
+    /// Example: `locket exec --env-file locket.env -- docker compose up -d`
     #[arg(trailing_var_arg = true, help_heading = None)]
     #[serde(default)]
     #[locket(overlay = "crate::config::parsers::vec_replace")]

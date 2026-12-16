@@ -93,8 +93,8 @@ pub struct SecretManagerArgs {
     /// Example:
     ///
     /// ```sh
-    ///     --secret db_password={{op://..}}
-    ///     --secret db/db_password={{op://..}}
+    ///     --secret "db_password={{ op://.. }}"
+    ///     --secret "db/db_password={{ op://.. }}"
     ///     --secret auth_key=@/templates/key.pem
     ///     --secret /run/secrets/app/=@/templates/app/
     ///     --secret @/templates/secrets.yaml

@@ -13,6 +13,8 @@ pub mod config;
 mod file;
 mod manager;
 mod registry;
+#[cfg(test)]
+mod tests;
 pub use crate::secrets::config::{InjectFailurePolicy, SecretManagerArgs, SecretManagerConfig};
 pub use crate::secrets::manager::SecretFileManager;
 

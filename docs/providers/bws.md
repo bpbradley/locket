@@ -10,10 +10,10 @@ This provider is based on the [Bitwarden Secrets Manager](https://bitwarden.com/
 1. Configure locket with your machine token. [Configuration Reference](../inject.md#bitwarden-secrets-provider)
 
 ```sh
-locket inject --provider bws --bws-token=file:/path/to/token
-    --out /run/secrets/locket
-    --secret=@/path/to/secrets.yaml
-    --secret=auth_key=@key.pem
+locket inject --provider bws --bws-token file:/path/to/token \
+    --out /run/secrets/locket \
+    --secret @/path/to/secrets.yaml \
+    --secret auth_key=@key.pem \
     --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
