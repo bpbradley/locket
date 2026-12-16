@@ -15,6 +15,9 @@
 //! @/tpl/key.pem              -> $out/key.pem (anonymous, name derived)
 //! ```
 //!
+//! Volume context ([`VolumeDest`]) accepts the same bindings, except that
+//! every destination is relative to the volume root.
+//!
 //! Env context uses the same idea with an env var name as the
 //! destination, and an anonymous `@/path/.env` meaning a dotenv file.
 //!
@@ -202,6 +205,25 @@ pub enum DestKind {
     Dir,
 }
 
+impl DestKind {
+    fn split(dest: &str) -> (&str, Self) {
+        let kind = if dest.ends_with('/') {
+            Self::Dir
+        } else {
+            Self::File
+        };
+        (dest.trim_end_matches('/'), kind)
+    }
+
+    /// An inline source has no file name, so it cannot land in a directory.
+    fn accepts(self, dest: &dyn fmt::Display, source: &Source) -> Result<(), BindingError> {
+        match (self, source) {
+            (Self::Dir, Source::Inline(_)) => Err(BindingError::InlineIntoDir(dest.to_string())),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The location half of a file destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestPath {
@@ -241,35 +263,26 @@ impl Dest for FileDest {
         if s.is_empty() {
             return Err(BindingError::EmptyDest);
         }
-        let kind = if s.ends_with('/') {
-            DestKind::Dir
-        } else {
-            DestKind::File
-        };
-        let trimmed = s.trim_end_matches('/');
+        let (trimmed, kind) = DestKind::split(s);
         let path = if s.starts_with('/') {
             let abs = if trimmed.is_empty() { "/" } else { trimmed };
             DestPath::Absolute(AbsolutePath::new(abs))
         } else {
-            let rel = trimmed
-                .parse()
-                .map_err(|reason| BindingError::InvalidDest {
-                    dest: s.to_string(),
-                    reason,
-                })?;
-            DestPath::OutRelative(rel)
+            DestPath::OutRelative(parse_rel_dest(s, trimmed)?)
         };
         Ok(FileDest { path, kind })
     }
 
     fn accepts(&self, source: &Source) -> Result<(), BindingError> {
-        match (self.kind, source) {
-            (DestKind::Dir, Source::Inline(_)) => {
-                Err(BindingError::InlineIntoDir(self.to_string()))
-            }
-            _ => Ok(()),
-        }
+        self.kind.accepts(self, source)
     }
+}
+
+fn parse_rel_dest(dest: &str, trimmed: &str) -> Result<RelPath, BindingError> {
+    trimmed.parse().map_err(|reason| BindingError::InvalidDest {
+        dest: dest.to_string(),
+        reason,
+    })
 }
 
 impl fmt::Display for FileDest {
@@ -282,6 +295,50 @@ impl fmt::Display for FileDest {
             f.write_str("/")?;
         }
         Ok(())
+    }
+}
+
+/// Always relative to the volume root, so a binding cannot write outside
+/// its volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeDest {
+    path: RelPath,
+    kind: DestKind,
+}
+
+impl Dest for VolumeDest {
+    fn parse_dest(s: &str) -> Result<Self, BindingError> {
+        if s.is_empty() {
+            return Err(BindingError::EmptyDest);
+        }
+        let (trimmed, kind) = DestKind::split(s);
+        Ok(VolumeDest {
+            path: parse_rel_dest(s, trimmed)?,
+            kind,
+        })
+    }
+
+    fn accepts(&self, source: &Source) -> Result<(), BindingError> {
+        self.kind.accepts(self, source)
+    }
+}
+
+impl fmt::Display for VolumeDest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.path.fmt(f)?;
+        if self.kind == DestKind::Dir {
+            f.write_str("/")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<VolumeDest> for FileDest {
+    fn from(dest: VolumeDest) -> Self {
+        FileDest {
+            path: DestPath::OutRelative(dest.path),
+            kind: dest.kind,
+        }
     }
 }
 
@@ -378,7 +435,20 @@ pub enum Binding<D> {
 pub struct Secret<D>(Binding<D>);
 
 pub type FileSecret = Secret<FileDest>;
+pub type VolumeSecret = Secret<VolumeDest>;
 pub type EnvSecret = Secret<EnvKey>;
+
+impl From<VolumeSecret> for FileSecret {
+    fn from(secret: VolumeSecret) -> Self {
+        Self(match secret.0 {
+            Binding::Bound { dst, src } => Binding::Bound {
+                dst: dst.into(),
+                src,
+            },
+            Binding::Anonymous(path) => Binding::Anonymous(path),
+        })
+    }
+}
 
 impl<D: Dest> Secret<D> {
     pub fn bound(dst: D, src: Source) -> Result<Self, BindingError> {
@@ -681,6 +751,40 @@ mod tests {
             assert!(
                 matches!(
                     EnvSecret::from_str(input),
+                    Err(BindingError::InvalidDest { .. })
+                ),
+                "'{input}' should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_destinations_stay_inside_the_volume() {
+        let fx = fixture();
+
+        let lower = |input: String| FileSecret::from(input.parse::<VolumeSecret>().unwrap());
+        let nested = lower("db/db_pass={{ bao://x }}".into());
+        let dir = lower(format!("app/=@{}", fx.dir));
+        let anonymous = lower(format!("@{}", fx.file));
+
+        let (dst, _) = bound(&nested);
+        assert_eq!(
+            dst.path(),
+            &DestPath::OutRelative("db/db_pass".parse().unwrap())
+        );
+        let (dst, _) = bound(&dir);
+        assert_eq!(dst.kind(), DestKind::Dir);
+        assert_eq!(anonymous.binding(), &Binding::Anonymous(fx.file.clone()));
+
+        for input in [
+            "/abs/file={{ bao://x }}",
+            "/={{ bao://x }}",
+            "../escape={{ bao://x }}",
+            "a/../../b={{ bao://x }}",
+        ] {
+            assert!(
+                matches!(
+                    VolumeSecret::from_str(input),
                     Err(BindingError::InvalidDest { .. })
                 ),
                 "'{input}' should be rejected"

@@ -151,3 +151,26 @@ fn image_default_conflicts_with_an_explicit_root_binding() {
     let manager = SecretFileManager::new(config.manager, Arc::new(MockProvider::default()));
     assert!(matches!(manager, Err(SecretError::SourceConflict { .. })));
 }
+
+#[cfg(all(feature = "volume", target_os = "linux"))]
+#[test]
+fn volume_defaults_reject_destinations_outside_the_volume() {
+    let volume = |args: &[&str], env: &[(&str, &str)]| {
+        let _env = EnvGuard::new(env, &["LOCKET_CONFIG", "LOCKET_VOLUME_DEFAULT_SECRETS"]);
+        Cli::try_parse_from(["locket", "volume"].iter().chain(args).copied())
+            .map(|cli| matches!(cli.cmd, Command::Volume(_)))
+            .map_err(|e| e.to_string())
+    };
+
+    assert_eq!(volume(&["--secrets", "db/pass=text"], &[]), Ok(true));
+
+    for dest in ["/etc/app/pass", "../pass"] {
+        let binding = format!("{dest}=text");
+
+        let flag = volume(&["--secrets", &binding], &[]).unwrap_err();
+        assert!(flag.contains("invalid destination"), "{flag}");
+
+        let env = volume(&[], &[("LOCKET_VOLUME_DEFAULT_SECRETS", &binding)]).unwrap_err();
+        assert!(env.contains("invalid destination"), "{env}");
+    }
+}

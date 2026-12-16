@@ -9,8 +9,12 @@ pub mod api;
 pub mod config;
 pub mod driver;
 pub mod error;
+mod mount;
+mod providers;
 pub mod registry;
 pub mod service;
+#[cfg(test)]
+mod tests;
 pub mod types;
 
 use crate::cmd::PluginConfig;

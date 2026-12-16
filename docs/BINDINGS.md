@@ -98,3 +98,5 @@ Prefix each destination with `secret.`:
 driver_opts:
   secret.db/db_pass: "{{ op://.. }}"
 ```
+
+Destinations are relative to the volume root. An absolute destination or one containing `..` is rejected when the volume is created, so a volume can never write outside itself. This also applies to the plugin's default secrets.

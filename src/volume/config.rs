@@ -1,21 +1,20 @@
 use super::types::MountFlags;
-use crate::binding::FileSecret;
+use crate::binding::{FileSecret, VolumeSecret};
 use crate::config::parsers::polymorphic_vec;
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
-use crate::provider::{ProviderArgs, SecretsProvider};
-use crate::secrets::{InjectFailurePolicy, MemSize, SecretFileManager, SecretManagerConfig};
+use crate::provider::ProviderArgs;
+use crate::secrets::{InjectFailurePolicy, MemSize, SecretManagerConfig};
 use crate::volume::types::DockerOptions;
 use crate::write::{FileWriter, FileWriterArgs, FsMode};
 use clap::Args;
 use locket_derive::LayeredConfig;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use std::sync::Arc;
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeSpec {
-    pub secrets: Vec<FileSecret>,
+    pub secrets: Vec<VolumeSecret>,
     pub watch: bool,
     pub inject_failure_policy: InjectFailurePolicy,
     pub max_file_size: MemSize,
@@ -68,6 +67,9 @@ pub struct VolumeArgs {
     /// These will typically be specified in driver_opts for volume.
     /// However, default secrets can be provided via CLI/ENV which would
     /// be available to all volumes by default.
+    ///
+    /// Destinations are relative to the volume root. Absolute
+    /// destinations are rejected.
     #[arg(
         long,
         alias = "secret",
@@ -77,7 +79,7 @@ pub struct VolumeArgs {
         hide_env_values = true
     )]
     #[serde(default, deserialize_with = "polymorphic_vec", alias = "secret")]
-    pub secrets: Vec<FileSecret>,
+    pub secrets: Vec<VolumeSecret>,
 
     /// Default behavior for file watching.
     ///
@@ -117,24 +119,18 @@ pub struct VolumeArgs {
 }
 
 impl VolumeSpec {
-    pub fn into_manager(
-        self,
-        mountpoint: AbsolutePath,
-        provider: Arc<dyn SecretsProvider>,
-    ) -> Result<SecretFileManager, LocketError> {
-        let config = SecretManagerConfig::default()
-            .with_secrets(self.secrets)
-            .with_writer(self.writer)
-            .with_outdir(mountpoint);
-
-        SecretFileManager::new(config, provider).map_err(LocketError::from)
+    pub fn manager_config(&self, mountpoint: AbsolutePath) -> SecretManagerConfig {
+        SecretManagerConfig::default()
+            .with_secrets(self.secrets.iter().cloned().map(FileSecret::from).collect())
+            .with_writer(self.writer.clone())
+            .with_outdir(mountpoint)
     }
 }
 
-impl TryFrom<DockerOptions> for VolumeArgs {
+impl TryFrom<&DockerOptions> for VolumeArgs {
     type Error = LocketError;
 
-    fn try_from(opts: DockerOptions) -> Result<Self, Self::Error> {
+    fn try_from(opts: &DockerOptions) -> Result<Self, Self::Error> {
         let json_val = expand_docker_options(opts);
 
         let args: VolumeArgs = serde_json::from_value(json_val).map_err(|e| {
@@ -145,14 +141,14 @@ impl TryFrom<DockerOptions> for VolumeArgs {
     }
 }
 
-fn expand_docker_options(opts: DockerOptions) -> Value {
+fn expand_docker_options(opts: &DockerOptions) -> Value {
     let mut root = Map::new();
 
     for (k, v) in opts {
         let (key, val) = if let Some((prefix, remainder)) = k.split_once('.') {
             (prefix, format!("{}={}", remainder, v))
         } else {
-            (k.as_str(), v)
+            (k.as_str(), v.clone())
         };
 
         match root.entry(key.to_string()) {

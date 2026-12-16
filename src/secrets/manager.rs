@@ -17,21 +17,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-/// A validated execution plan for injection. what the configured bindings
-/// materialize to at runtime, computed before injection
+/// What the configured bindings materialize to at runtime.
 ///
 /// Bindings lower into three classes: inline sources become literal files,
 /// disk file sources become pinned files,
 /// and disk directory sources become registry mappings.
 ///
-/// Construction validates the result, so an invalid plan cannot exist.
-struct InjectionPlan {
+/// Construction validates the result, so an invalid lowering cannot exist.
+struct LoweredBindings {
     literals: Vec<SecretFile>,
     pinned: Vec<SecretFile>,
     mappings: Vec<PathMapping>,
 }
 
-impl InjectionPlan {
+impl LoweredBindings {
     fn new(
         secrets: &[FileSecret],
         out: &AbsolutePath,
@@ -160,6 +159,72 @@ fn derive_filename(path: &CanonicalPath) -> Result<&str, SecretError> {
     })
 }
 
+/// Building a plan reads the configured sources but needs no provider and
+/// writes nothing, so a configuration can be checked before any resource
+/// is acquired on its behalf.
+pub struct InjectionPlan {
+    config: SecretManagerConfig,
+    registry: SecretFileRegistry,
+    literals: Vec<SecretFile>,
+}
+
+impl InjectionPlan {
+    pub fn new(config: SecretManagerConfig) -> Result<Self, SecretError> {
+        let lowered = LoweredBindings::new(&config.secrets, &config.out, config.max_file_size)?;
+        let registry =
+            SecretFileRegistry::new(lowered.mappings, lowered.pinned, config.max_file_size);
+
+        let plan = Self {
+            config,
+            registry,
+            literals: lowered.literals,
+        };
+        plan.collisions()?;
+        Ok(plan)
+    }
+
+    fn iter_secrets(&self) -> impl Iterator<Item = &SecretFile> {
+        self.registry.iter().chain(self.literals.iter())
+    }
+
+    fn collisions(&self) -> Result<(), SecretError> {
+        // Collect all secret destinations and label their sources
+        let mut entries: Vec<(&AbsolutePath, String)> = Vec::new();
+
+        for file in self.iter_secrets() {
+            entries.push((file.dest(), format!("File({})", file.source().label())));
+        }
+
+        // Sort Lexicographically
+        entries.sort_by_key(|(path, _)| *path);
+
+        // Linear scan
+        for i in 0..entries.len().saturating_sub(1) {
+            let (curr_path, curr_src) = &entries[i];
+            let (next_path, next_src) = &entries[i + 1];
+
+            // Collision
+            if curr_path == next_path {
+                return Err(SecretError::Collision {
+                    first: curr_src.clone(),
+                    second: next_src.clone(),
+                    dst: curr_path.to_path_buf(),
+                });
+            }
+
+            // Nesting conflict
+            if next_path.starts_with(curr_path) {
+                return Err(SecretError::StructureConflict {
+                    blocker: curr_src.clone(),
+                    blocked: next_src.clone(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Manager for secret files, responsible for resolving and materializing secrets
 /// based on templates and secret references.
 ///
@@ -177,20 +242,16 @@ impl SecretFileManager {
         config: SecretManagerConfig,
         provider: Arc<dyn SecretsProvider>,
     ) -> Result<Self, SecretError> {
-        let plan = InjectionPlan::new(&config.secrets, &config.out, config.max_file_size)?;
+        Ok(Self::from_plan(InjectionPlan::new(config)?, provider))
+    }
 
-        let registry = SecretFileRegistry::new(plan.mappings, plan.pinned, config.max_file_size);
-
-        let manager = Self {
-            config,
-            registry,
+    pub(crate) fn from_plan(plan: InjectionPlan, provider: Arc<dyn SecretsProvider>) -> Self {
+        Self {
+            config: plan.config,
+            registry: plan.registry,
             literals: plan.literals,
             provider,
-        };
-
-        manager.collisions()?;
-
-        Ok(manager)
+        }
     }
 
     pub fn iter_secrets(&self) -> impl Iterator<Item = &SecretFile> {
@@ -326,43 +387,6 @@ impl SecretFileManager {
         for file in self.iter_secrets() {
             self.process(file).await?;
         }
-        Ok(())
-    }
-
-    fn collisions(&self) -> Result<(), SecretError> {
-        // Collect all secret destinations and label their sources
-        let mut entries: Vec<(&AbsolutePath, String)> = Vec::new();
-
-        for file in self.iter_secrets() {
-            entries.push((file.dest(), format!("File({})", file.source().label())));
-        }
-
-        // Sort Lexicographically
-        entries.sort_by_key(|(path, _)| *path);
-
-        // Linear scan
-        for i in 0..entries.len().saturating_sub(1) {
-            let (curr_path, curr_src) = &entries[i];
-            let (next_path, next_src) = &entries[i + 1];
-
-            // Collision
-            if curr_path == next_path {
-                return Err(SecretError::Collision {
-                    first: curr_src.clone(),
-                    second: next_src.clone(),
-                    dst: curr_path.to_path_buf(),
-                });
-            }
-
-            // Nesting conflict
-            if next_path.starts_with(curr_path) {
-                return Err(SecretError::StructureConflict {
-                    blocker: curr_src.clone(),
-                    blocked: next_src.clone(),
-                });
-            }
-        }
-
         Ok(())
     }
 
@@ -582,7 +606,7 @@ mod tests {
         .map(|s| s.parse().unwrap())
         .collect();
 
-        let plan = InjectionPlan::new(&secrets, &out, MemSize::default()).unwrap();
+        let plan = LoweredBindings::new(&secrets, &out, MemSize::default()).unwrap();
 
         let literal_dests: Vec<&Path> = plan.literals.iter().map(|f| f.dest().as_path()).collect();
         assert_eq!(literal_dests, vec![Path::new("/out/db/db_pass")]);
@@ -620,7 +644,7 @@ mod tests {
         .collect();
 
         assert!(matches!(
-            InjectionPlan::new(&secrets, &out, MemSize::default()),
+            LoweredBindings::new(&secrets, &out, MemSize::default()),
             Err(SecretError::SourceConflict { .. })
         ));
     }
@@ -639,7 +663,7 @@ mod tests {
             .collect();
 
         assert!(matches!(
-            InjectionPlan::new(&secrets, &out, MemSize::default()),
+            LoweredBindings::new(&secrets, &out, MemSize::default()),
             Err(SecretError::Loop { .. })
         ));
     }

@@ -16,6 +16,7 @@ mod registry;
 #[cfg(test)]
 mod tests;
 pub use crate::secrets::config::{InjectFailurePolicy, SecretManagerArgs, SecretManagerConfig};
+pub(crate) use crate::secrets::manager::InjectionPlan;
 pub use crate::secrets::manager::SecretFileManager;
 
 #[derive(Debug, Error)]
