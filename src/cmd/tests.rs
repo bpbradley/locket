@@ -266,3 +266,55 @@ async fn exec_never_overwrites_an_env_input_or_starts_the_child() {
         assert!(!started.exists());
     }
 }
+
+#[cfg(feature = "exec")]
+#[tokio::test]
+async fn exec_requires_regular_files_for_every_env_input() {
+    use crate::env::EnvError;
+
+    let fx = Fixture::new();
+    fx.write("directory/app.env", "KEY=value");
+    nix::unistd::mkfifo(&fx.root().join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let started = fx.root().join("started");
+
+    for input in ["directory", "pipe"] {
+        for [flag, value] in [
+            ["--env-file", "{root}/{input}"],
+            ["--env", "@{root}/{input}"],
+            ["--env", "NAME=@{root}/{input}"],
+        ] {
+            let value = fx.expand(&value.replace("{input}", input));
+            let config = exec(&[flag, &value, "--", "touch", &started.to_string_lossy()]).unwrap();
+
+            let result = super::exec::run(config).await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(LocketError::Env(EnvError::Secret(
+                        SecretError::NotRegularFile(_) | SecretError::UnsupportedSource(_)
+                    )))
+                ),
+                "{flag} {value}: {result:?}"
+            );
+            assert!(!started.exists());
+        }
+    }
+}
+
+#[test]
+fn toml_errors_name_the_place_without_quoting_the_line() {
+    let fx = Fixture::new();
+    let config = fx.write(
+        "locket.toml",
+        "out = \"/run/secrets\"\nsecrets = [\"key=inline-marker\" \"other=text\"]\n",
+    );
+
+    let error = inject(&["--config", &config.to_string_lossy()], &[])
+        .expect_err("the array is missing a comma")
+        .to_string();
+
+    assert!(error.contains("locket.toml"), "{error}");
+    assert!(error.contains("line 2, column"), "{error}");
+    assert!(!error.contains("inline-marker"), "{error}");
+}

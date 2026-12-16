@@ -6,14 +6,17 @@
 use crate::binding::{Binding, DestKind, FileSecret, Source};
 use crate::events::{EventHandler, FsEvent, HandlerError};
 use crate::path::{AbsolutePath, CanonicalPath};
-use crate::provider::SecretsProvider;
+use crate::provider::{ProviderError, SecretsProvider};
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
+use crate::secrets::file::{FileSource, SecretFile};
 use crate::secrets::footprint::Footprint;
 use crate::secrets::registry::{PathMapping, SecretFileRegistry};
-use crate::secrets::{MemSize, SecretError, file::SecretFile};
+use crate::secrets::{MemSize, SecretError};
+use crate::source::{self, ResolvedFile, ResolvedSource};
 use crate::template::Template;
 use async_trait::async_trait;
 use secrecy::ExposeSecret;
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -63,35 +66,38 @@ impl LoweredBindings {
                     dst,
                     src: Source::Disk(path),
                 } => {
-                    let source = path.canonicalize()?;
                     let root = dst.resolve(out);
-                    if source.is_dir() {
-                        lowered.mappings.push(PathMapping::new(source, root));
-                    } else {
-                        let dest = match dst.kind() {
-                            DestKind::File => root,
-                            DestKind::Dir => root.join(derive_filename(&source)?),
-                        };
-                        lowered
-                            .pinned
-                            .push(SecretFile::from_file(source, dest, max_file_size));
+                    match ResolvedSource::find(path)? {
+                        ResolvedSource::Directory(dir) => lowered
+                            .mappings
+                            .push(PathMapping::new(dir.into_path(), root)),
+                        ResolvedSource::File(file) => {
+                            let dest = match dst.kind() {
+                                DestKind::File => root,
+                                DestKind::Dir => root.join(file.name()?),
+                            };
+                            lowered.pin(file, dest, max_file_size);
+                        }
                     }
                 }
-                Binding::Anonymous(path) => {
-                    let source = path.canonicalize()?;
-                    if source.is_dir() {
-                        lowered.mappings.push(PathMapping::new(source, out.clone()));
-                    } else {
-                        let dest = out.join(derive_filename(&source)?);
-                        lowered
-                            .pinned
-                            .push(SecretFile::from_file(source, dest, max_file_size));
+                Binding::Anonymous(path) => match ResolvedSource::find(path)? {
+                    ResolvedSource::Directory(dir) => lowered
+                        .mappings
+                        .push(PathMapping::new(dir.into_path(), out.clone())),
+                    ResolvedSource::File(file) => {
+                        let dest = out.join(file.name()?);
+                        lowered.pin(file, dest, max_file_size);
                     }
-                }
+                },
             }
         }
 
         Ok(lowered)
+    }
+
+    fn pin(&mut self, file: ResolvedFile, dest: AbsolutePath, max_file_size: MemSize) {
+        self.pinned
+            .push(SecretFile::from_file(file.into_path(), dest, max_file_size));
     }
 
     /// Rejects two bindings sharing one source path.
@@ -121,15 +127,6 @@ impl LoweredBindings {
         }
         Ok(())
     }
-}
-
-fn derive_filename(path: &CanonicalPath) -> Result<&str, SecretError> {
-    path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
-        SecretError::Parse(format!(
-            "Could not derive a valid filename from path: {:?}",
-            path
-        ))
-    })
 }
 
 /// Building a plan reads the configured sources but needs no provider and
@@ -245,42 +242,60 @@ impl SecretFileManager {
         pinned.chain(mapped).collect()
     }
 
-    async fn resolve(&self, file: &SecretFile) -> Result<String, SecretError> {
-        let f = file.clone();
-        let content =
-            tokio::task::spawn_blocking(move || f.content().map(|c| c.into_owned())).await??;
+    /// Reads the content of `file` exactly once.
+    async fn snapshot<'a>(&self, file: &'a SecretFile) -> Result<Cow<'a, str>, SecretError> {
+        match file.source() {
+            FileSource::Inline(template) => Ok(Cow::Borrowed(template)),
+            FileSource::Disk(path) => {
+                let (path, limit) = (path.clone(), file.max_size());
+                let content =
+                    tokio::task::spawn_blocking(move || source::read(&path, limit)).await??;
+                Ok(Cow::Owned(content))
+            }
+        }
+    }
 
-        let tpl = Template::parse(&content, &*self.provider);
+    /// Resolves the references in `content` through the provider.
+    async fn render<'a>(
+        &self,
+        dest: &AbsolutePath,
+        content: &'a str,
+    ) -> Result<Cow<'a, str>, ProviderError> {
+        let tpl = Template::parse(content, &*self.provider);
 
         if tpl.has_secrets() {
-            let references_to_fetch = tpl.references();
+            let references = tpl.references();
 
-            info!(dst=?file.dest(), count=references_to_fetch.len(), "fetching secrets from template");
-            let secrets_map = self.provider.fetch_map(&references_to_fetch).await?;
+            info!(
+                ?dest,
+                count = references.len(),
+                "fetching secrets from template"
+            );
+            let secrets = self.provider.fetch_map(&references).await?;
 
-            let output = tpl.render_with(|k| secrets_map.get(k).map(|s| s.expose_secret()));
-            Ok(output.into_owned())
-        } else {
-            // Try to parse the entire trimmed content as a single reference.
-            if let Some(reference) = self.provider.parse(content.trim()) {
-                info!(dst=?file.dest(), "fetching bare secret");
+            return Ok(tpl.render_with(|k| secrets.get(k).map(|s| s.expose_secret())));
+        }
 
-                let secrets_map = self
-                    .provider
-                    .fetch_map(std::slice::from_ref(&reference))
-                    .await?;
+        // Content that is nothing but one reference resolves as a whole.
+        let Some(reference) = self.provider.parse(content.trim()) else {
+            debug!(?dest, "no resolvable secrets found; passing through");
+            return Ok(Cow::Borrowed(content));
+        };
 
-                match secrets_map.get(&reference) {
-                    Some(val) => Ok(val.expose_secret().to_string()),
-                    None => {
-                        warn!(dst=?file.dest(), "provider returned success but secret value was missing");
-                        Ok(content) // Fallback to original content
-                    }
-                }
-            } else {
-                // Not a template and not a bare secret, so just return the original content.
-                debug!(dst=?file.dest(), "no resolvable secrets found; passing through");
-                Ok(content)
+        info!(?dest, "fetching bare secret");
+        let secrets = self
+            .provider
+            .fetch_map(std::slice::from_ref(&reference))
+            .await?;
+
+        match secrets.get(&reference) {
+            Some(value) => Ok(Cow::Owned(value.expose_secret().to_string())),
+            None => {
+                warn!(
+                    ?dest,
+                    "provider returned success but secret value was missing"
+                );
+                Ok(Cow::Borrowed(content))
             }
         }
     }
@@ -295,60 +310,38 @@ impl SecretFileManager {
         Ok(())
     }
 
-    async fn handle_policy(
-        &self,
-        file: &SecretFile,
-        err: SecretError,
-        policy: InjectFailurePolicy,
-    ) -> Result<(), SecretError> {
-        if let SecretError::SourceMissing(path) = &err {
-            debug!("Source doesn't exist: {:?}. Ignoring.", path);
-            return Ok(());
-        }
+    /// Reads, resolves and publishes one file.
+    ///
+    /// Under the passthrough policy a provider failure publishes the
+    /// snapshot that was just read, unresolved. No other failure publishes
+    /// raw content, and the source is never read a second time.
+    async fn inject(&self, file: &SecretFile) -> Result<(), SecretError> {
+        let raw = self.snapshot(file).await?;
 
-        match policy {
-            InjectFailurePolicy::Error => Err(err),
-            InjectFailurePolicy::Passthrough => {
+        let content = match self.render(file.dest(), &raw).await {
+            Ok(rendered) => rendered,
+            Err(e) if self.config.inject_failure_policy == InjectFailurePolicy::Passthrough => {
                 warn!(
-                    src = ?file.source().label(),
+                    src = %file.source().label(),
                     dst = ?file.dest(),
-                    error = ?err,
-                    "injection failed; policy=passthrough. Reverting to raw copy."
+                    error = %e,
+                    "provider resolution failed; policy=passthrough, publishing the source unresolved"
                 );
-                let f = file.clone();
-                let raw = tokio::task::spawn_blocking(move || {
-                    // unwrap_or_default to take IO errors during fallback
-                    // if we can't read the source, we just don't write anything
-                    f.content().map(|c| c.into_owned()).unwrap_or_default()
-                })
-                .await?;
+                Cow::Borrowed(raw.as_ref())
+            }
+            Err(e) => return Err(e.into()),
+        };
 
-                if !raw.is_empty() {
-                    self.materialize(file, raw).await?;
-                }
-                Ok(())
-            }
-            InjectFailurePolicy::Ignore => {
-                warn!(src = ?file.source().label(), dst = ?file.dest(), error = ?err, "injection failed; ignoring");
-                Ok(())
-            }
-        }
+        self.materialize(file, content.into_owned()).await
     }
 
     pub async fn process(&self, file: &SecretFile) -> Result<(), SecretError> {
-        match self.resolve(file).await {
-            Ok(content) => {
-                if let Err(e) = self.materialize(file, content).await {
-                    return self
-                        .handle_policy(file, e, self.config.inject_failure_policy)
-                        .await;
-                }
+        match self.inject(file).await {
+            Err(e) if self.config.inject_failure_policy == InjectFailurePolicy::Ignore => {
+                warn!(src = %file.source().label(), dst = ?file.dest(), error = %e, "injection failed; ignoring");
                 Ok(())
             }
-            Err(e) => {
-                self.handle_policy(file, e, self.config.inject_failure_policy)
-                    .await
-            }
+            result => result,
         }
     }
 
@@ -486,15 +479,19 @@ impl SecretFileManager {
             return Ok(());
         }
 
-        match self.registry.upsert(src.into())? {
-            Some(file) => {
-                self.process(&file).await?;
+        let Some(file) = self.registry.upsert(src.into())? else {
+            return Ok(());
+        };
+
+        match self.process(&file).await {
+            // Events are handled after the fact, so the file can be gone
+            // again. Its removal arrives as an event of its own.
+            Err(SecretError::SourceMissing(path)) => {
+                debug!(?path, "source vanished before it was read; ignoring");
+                Ok(())
             }
-            None => {
-                // File ignored
-            }
+            result => result,
         }
-        Ok(())
     }
 }
 

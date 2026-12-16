@@ -60,6 +60,15 @@ pub enum SecretError {
     #[error("source path missing: {0:?}")]
     SourceMissing(PathBuf),
 
+    #[error("source {0:?} is neither a regular file nor a directory")]
+    UnsupportedSource(PathBuf),
+
+    #[error("source {0:?} is not a regular file")]
+    NotRegularFile(PathBuf),
+
+    #[error("source {0:?} is not valid UTF-8")]
+    InvalidUtf8(PathBuf),
+
     #[error("destination {dst:?} is inside source {src:?}")]
     Loop { src: PathBuf, dst: PathBuf },
 

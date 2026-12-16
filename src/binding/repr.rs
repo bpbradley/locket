@@ -7,7 +7,7 @@ use super::{
     Binding, BindingError, Dest, EnvSecret, Secret, Source, parse_env_file, shorthand_keeps,
     source_path,
 };
-use crate::path::SourcePath;
+use crate::source::SourcePath;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

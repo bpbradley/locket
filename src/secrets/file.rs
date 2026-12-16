@@ -1,11 +1,10 @@
-use super::{MemSize, SecretError};
-use crate::binding::SourceReader;
+use super::MemSize;
 use crate::path::{AbsolutePath, CanonicalPath};
 use std::borrow::Cow;
-use std::path::Path;
+use std::fmt;
 
 /// Where the content of a secret file comes from at runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FileSource {
     /// Inline template text from the configuration.
     Inline(String),
@@ -28,11 +27,14 @@ impl FileSource {
             Self::Inline(_) => Cow::Borrowed("inline"),
         }
     }
+}
 
-    fn read(&self) -> SourceReader<'_> {
+/// Inline text can hold secret material, so it never reaches debug output.
+impl fmt::Debug for FileSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Disk(path) => SourceReader::disk(path),
-            Self::Inline(template) => SourceReader::inline(template),
+            Self::Inline(_) => f.write_str("Inline(<redacted>)"),
+            Self::Disk(path) => f.debug_tuple("Disk").field(path).finish(),
         }
     }
 }
@@ -72,18 +74,8 @@ impl SecretFile {
         &self.source
     }
 
-    pub fn content(&self) -> Result<Cow<'_, str>, SecretError> {
-        self.source
-            .read()
-            .limit(self.max_size)
-            .fetch()?
-            .ok_or_else(|| {
-                let path = self
-                    .source
-                    .path()
-                    .map(|p| p.as_ref())
-                    .unwrap_or_else(|| Path::new("<unknown>"));
-                SecretError::SourceMissing(path.to_path_buf())
-            })
+    /// The most this file's source may hold.
+    pub fn max_size(&self) -> MemSize {
+        self.max_size
     }
 }

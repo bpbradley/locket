@@ -13,7 +13,7 @@ A source can be:
 - A directory on disk containing template files (`@/path/to/dir/`, file destinations only)
 
 Whitespace around the destination is ignored. The source is used exactly as written.
-A relative path after `@` is resolved against the working directory.
+A relative path after `@` is resolved against the working directory of the process, even when it is written in a TOML file stored elsewhere.
 
 ## File destinations (`inject`, `exec`, `volume`)
 
@@ -28,17 +28,22 @@ Relative destinations are placed inside `--out` (shown as `$out` below, default 
 | `certs/=@/tpl/key.pem` | `$out/certs/key.pem` (file placed inside directory, keeps its name) |
 | `app/=@/tpl/app/` | directory tree written under `$out/app/` |
 | `/run/secrets/app/=@/tpl/app/` | directory tree written under `/run/secrets/app/` |
-| `@/tpl/secrets.yaml` | `$out/secrets.yaml` (name taken from file) |
+| `@/tpl/secrets.yaml` | `$out/secrets.yaml` (name taken from the path as written) |
 | `@/tpl/` | directory tree written under `$out/` |
 
 Rules:
 
 1. A trailing `/` on the destination means a directory. If the source is a directory, the destination is always treated as a directory either way.
-2. Files and directories on disk must exist at startup. Relative destinations cannot contain `..` and always stay inside `$out`.
+2. Files and directories on disk must exist at startup, and must be regular files or directories. Relative destinations cannot contain `..` and always stay inside `$out`.
 3. An inline template cannot target a directory (there is no filename to use) and cannot omit its destination.
 4. Each file or directory on disk can only be bound once. Binding the same source path twice fails at startup. To write one secret to multiple files, use separate inline bindings.
 5. When bindings overlap, a binding for a specific file beats a directory binding, and a more specific directory source beats a parent directory.
 6. A destination can never overwrite an input. Startup fails if a destination is one of the source files, lies inside a source directory, or is a directory that contains a source. Symbolic links are resolved first, so an alias does not hide an overlap. The same applies to env files read by `exec` and to the status file written by `inject`.
+
+7. A source that is a symbolic link is read through the link, but a derived file name comes from the path as written. `@/tpl/current.pem` produces `$out/current.pem` even when `current.pem` links to `v3.pem`.
+8. Every source is read once per injection, up to `--max-file-size`. A source that is too large, is not valid UTF-8 or cannot be read is an error and is never copied to its destination. The `passthrough` policy only covers secrets the provider fails to resolve.
+
+Everything above is checked before the provider is contacted and before anything is written, so a configuration error leaves the disk untouched.
 
 ## Environment destinations (`exec`, `compose`)
 
@@ -51,6 +56,8 @@ The destination is a POSIX environment variable name. Directory sources are not 
 | `@/path/.env` | dotenv file: each entry becomes an environment variable |
 
 `--env-file /path/.env` is shorthand for `@/path/.env`.
+
+Every file named here must be a regular file when the command starts. Directories, FIFOs and devices are rejected.
 
 ## Examples
 

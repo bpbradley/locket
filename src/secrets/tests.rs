@@ -1,7 +1,7 @@
 //! Injection behavior, exercised end to end through [`SecretFileManager`]
 //! with a mock provider and a temporary template tree.
 
-use super::{InjectFailurePolicy, SecretError, SecretFileManager};
+use super::{InjectFailurePolicy, InjectionPlan, MemSize, SecretError, SecretFileManager};
 use crate::provider::ProviderError;
 use crate::testing::{Fixture, MockProvider, tree};
 use std::sync::Arc;
@@ -319,4 +319,109 @@ async fn output_beside_an_input_is_allowed() {
         Fixture::tree(&fx.root().join("templates")),
         tree([("key", "{{ test:pass }}"), ("rendered", "hunter2")])
     );
+}
+
+#[tokio::test]
+async fn a_linked_source_keeps_the_name_it_was_configured_with() {
+    let fx = Fixture::new();
+    fx.write("store/v3.pem", "{{ test:pass }}");
+    fx.write("store/v7.crt", "certificate");
+    for (target, link) in [
+        ("store/v3.pem", "current.pem"),
+        ("store/v7.crt", "current.crt"),
+    ] {
+        std::os::unix::fs::symlink(fx.root().join(target), fx.root().join(link)).unwrap();
+    }
+
+    inject(
+        &fx,
+        &["@{root}/current.pem", "certs/=@{root}/current.crt"],
+        &provider(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fx.outputs(),
+        tree([
+            ("current.pem", "hunter2"),
+            ("certs/current.crt", "certificate")
+        ])
+    );
+}
+
+/// Passthrough publishes an unresolved source when the provider fails. A
+/// source that cannot be read is never published under any policy.
+#[tokio::test]
+async fn an_unreadable_source_is_never_published() {
+    type Expected = fn(&SecretError) -> bool;
+
+    let fx = Fixture::new();
+    let provider = provider();
+    let cases: [(&str, &[u8], bool, Expected); 3] = [
+        ("large", &[b'x'; 33], false, |e| {
+            matches!(
+                e,
+                SecretError::SourceTooLarge {
+                    size: 33,
+                    limit: 32,
+                    ..
+                }
+            )
+        }),
+        ("binary", &[0xff, 0xfe], false, |e| {
+            matches!(e, SecretError::InvalidUtf8(_))
+        }),
+        (
+            "vanished",
+            b"{{ test:pass }}",
+            true,
+            |e| matches!(e, SecretError::SourceMissing(path) if path.ends_with("templates/vanished")),
+        ),
+    ];
+
+    for (name, content, vanishes, expected) in cases {
+        for policy in [
+            InjectFailurePolicy::Error,
+            InjectFailurePolicy::Passthrough,
+            InjectFailurePolicy::Ignore,
+        ] {
+            let source = fx.template(name, content);
+            let mut config = fx.config(&[&format!("@{{root}}/templates/{name}")]);
+            config.inject_failure_policy = policy;
+            config.max_file_size = MemSize::new(32);
+            let manager = SecretFileManager::new(config, provider.clone()).unwrap();
+            if vanishes {
+                std::fs::remove_file(&source).unwrap();
+            }
+
+            let result = manager.inject_all().await;
+
+            match policy {
+                InjectFailurePolicy::Ignore => result.unwrap(),
+                _ => {
+                    let error = result.unwrap_err();
+                    assert!(expected(&error), "{name} under {policy:?}: {error}");
+                }
+            }
+            assert_eq!(fx.outputs(), tree([]), "{name} under {policy:?}");
+        }
+    }
+    assert_eq!(provider.fetch_calls(), 0);
+}
+
+#[test]
+fn inline_text_stays_out_of_diagnostics() {
+    const MARKER: &str = "inline-marker";
+    let fx = Fixture::new();
+    let config = fx.config(&[&format!("a={MARKER}"), &format!("a={MARKER}-again")]);
+
+    let debug = format!("{config:#?}");
+    let Err(error) = InjectionPlan::new(config) else {
+        panic!("two bindings share a destination");
+    };
+    let report = format!("{error} {error:?}");
+
+    assert!(!debug.contains(MARKER), "{debug}");
+    assert!(!report.contains(MARKER), "{report}");
 }

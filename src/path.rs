@@ -56,7 +56,7 @@ pub enum PathError {
     WorkingDir(std::io::ErrorKind),
 }
 
-fn well_formed(path: &Path) -> Result<(), PathError> {
+pub(crate) fn well_formed(path: &Path) -> Result<(), PathError> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.is_empty() {
         Err(PathError::Empty)
@@ -183,51 +183,6 @@ impl CanonicalPath {
 impl From<CanonicalPath> for AbsolutePath {
     fn from(canon: CanonicalPath) -> Self {
         Self(canon.0)
-    }
-}
-
-/// The path of a source on disk, exactly as configured.
-///
-/// Validation is lexical. Existence, file kind and link targets are decided
-/// when a plan is built, so parsing never touches the disk.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SourcePath(PathBuf);
-
-impl SourcePath {
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self, PathError> {
-        let path = path.into();
-        well_formed(&path)?;
-        Ok(Self(path))
-    }
-    pub fn as_path(&self) -> &Path {
-        &self.0
-    }
-    pub fn to_str(&self) -> Result<&str, PathError> {
-        self.0.to_str().ok_or(PathError::NotUtf8)
-    }
-    /// Finds the file or directory this path currently names.
-    pub fn canonicalize(&self) -> Result<CanonicalPath, SecretError> {
-        CanonicalPath::try_new(&self.0)
-    }
-}
-
-impl FromStr for SourcePath {
-    type Err = PathError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::new(s)
-    }
-}
-
-impl AsRef<Path> for SourcePath {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for SourcePath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.display().fmt(f)
     }
 }
 

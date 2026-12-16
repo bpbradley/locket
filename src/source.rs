@@ -1,0 +1,271 @@
+//! Disk inputs. A [`SourcePath`] as configured, what it names when a
+//! plan is built, and bounded reads of files.
+
+use crate::path::{CanonicalPath, PathError, well_formed};
+use crate::secrets::{MemSize, SecretError};
+use nix::fcntl::OFlag;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// The path of a source on disk, exactly as configured.
+///
+/// Validation is lexical. Existence, file kind and link targets are decided
+/// when a plan is built, so parsing never touches the disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourcePath(PathBuf);
+
+impl SourcePath {
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, PathError> {
+        let path = path.into();
+        well_formed(&path)?;
+        Ok(Self(path))
+    }
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn to_str(&self) -> Result<&str, PathError> {
+        self.0.to_str().ok_or(PathError::NotUtf8)
+    }
+}
+
+impl FromStr for SourcePath {
+    type Err = PathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl AsRef<Path> for SourcePath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl fmt::Display for SourcePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFile {
+    path: CanonicalPath,
+    configured: SourcePath,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedDirectory(CanonicalPath);
+
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedSource {
+    File(ResolvedFile),
+    Directory(ResolvedDirectory),
+}
+
+impl ResolvedSource {
+    /// Follows symbolic links. A relative path is relative to the working
+    /// directory.
+    pub(crate) fn find(configured: &SourcePath) -> Result<Self, SecretError> {
+        let path = CanonicalPath::try_new(configured)?;
+        let kind = std::fs::metadata(&path)?.file_type();
+
+        if kind.is_dir() {
+            Ok(Self::Directory(ResolvedDirectory(path)))
+        } else if kind.is_file() {
+            Ok(Self::File(ResolvedFile {
+                path,
+                configured: configured.clone(),
+            }))
+        } else {
+            Err(SecretError::UnsupportedSource(
+                configured.as_path().to_path_buf(),
+            ))
+        }
+    }
+}
+
+impl ResolvedFile {
+    #[cfg(any(feature = "exec", feature = "compose"))]
+    pub(crate) fn find(configured: &SourcePath) -> Result<Self, SecretError> {
+        match ResolvedSource::find(configured)? {
+            ResolvedSource::File(file) => Ok(file),
+            ResolvedSource::Directory(_) => Err(SecretError::NotRegularFile(
+                configured.as_path().to_path_buf(),
+            )),
+        }
+    }
+
+    /// The file name as it was configured. A symbolic link contributes its
+    /// own name, not the name of its target.
+    pub(crate) fn name(&self) -> Result<&str, SecretError> {
+        self.configured
+            .as_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                SecretError::Parse(format!(
+                    "Could not derive a valid filename from path: {:?}",
+                    self.configured.as_path()
+                ))
+            })
+    }
+
+    pub(crate) fn into_path(self) -> CanonicalPath {
+        self.path
+    }
+}
+
+impl ResolvedDirectory {
+    pub(crate) fn into_path(self) -> CanonicalPath {
+        self.0
+    }
+}
+
+/// Reads a regular file in one pass, refusing more than `limit` bytes.
+///
+/// The file is opened once and every check is made on the open handle, so
+/// replacing the path meanwhile cannot change what was checked. The open
+/// never blocks, even when the path has become a FIFO.
+pub(crate) fn read(path: &CanonicalPath, limit: MemSize) -> Result<String, SecretError> {
+    let too_large = |size: u64| SecretError::SourceTooLarge {
+        path: path.to_path_buf(),
+        size,
+        limit: limit.bytes,
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => SecretError::SourceMissing(path.to_path_buf()),
+            _ => SecretError::Io(e),
+        })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(SecretError::NotRegularFile(path.to_path_buf()));
+    }
+    if meta.len() > limit.bytes {
+        return Err(too_large(meta.len()));
+    }
+
+    // The recorded size is not reliable. A file size can change after the check,
+    // and some filesystems report no size at all, so the read is bounded
+    // by itself. Reading one byte past the limit means the content is too large.
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let read = file
+        .take(limit.bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let read = u64::try_from(read).unwrap_or(u64::MAX);
+    if read > limit.bytes {
+        return Err(too_large(read));
+    }
+
+    String::from_utf8(bytes).map_err(|_| SecretError::InvalidUtf8(path.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Fixture;
+
+    fn canonical(path: &std::path::Path) -> CanonicalPath {
+        CanonicalPath::try_new(path).unwrap()
+    }
+
+    fn limit(bytes: u64) -> MemSize {
+        MemSize { bytes }
+    }
+
+    #[test]
+    fn reads_are_bounded_by_what_is_actually_read() {
+        let fx = Fixture::new();
+        let exact = canonical(&fx.write("exact", "12345678"));
+        let empty = canonical(&fx.write("empty", ""));
+
+        assert_eq!(read(&exact, limit(8)).unwrap(), "12345678");
+        assert_eq!(read(&empty, limit(0)).unwrap(), "");
+        assert_eq!(read(&exact, MemSize::MAX).unwrap(), "12345678");
+        assert!(matches!(
+            read(&exact, limit(7)),
+            Err(SecretError::SourceTooLarge {
+                size: 8,
+                limit: 7,
+                ..
+            })
+        ));
+
+        // procfs reports a size of zero for files that have content, the
+        // way a file that grows after the size check would.
+        let unsized_file = canonical(std::path::Path::new("/proc/self/status"));
+        assert_eq!(std::fs::metadata(&unsized_file).unwrap().len(), 0);
+        assert!(matches!(
+            read(&unsized_file, limit(16)),
+            Err(SecretError::SourceTooLarge {
+                size: 17,
+                limit: 16,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_path_that_stopped_being_a_regular_file_is_refused_without_blocking() {
+        let fx = Fixture::new();
+        let path = canonical(&fx.write("input", "content"));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            read(&path, MemSize::MAX),
+            Err(SecretError::SourceMissing(missing)) if missing == path.as_path()
+        ));
+
+        nix::unistd::mkfifo(path.as_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(matches!(
+            read(&path, MemSize::MAX),
+            Err(SecretError::NotRegularFile(_))
+        ));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            read(&path, MemSize::MAX),
+            Err(SecretError::NotRegularFile(_))
+        ));
+    }
+
+    #[test]
+    fn a_file_keeps_the_name_it_was_configured_with() {
+        let fx = Fixture::new();
+        fx.write("v3.pem", "key");
+        std::os::unix::fs::symlink(fx.root().join("v3.pem"), fx.root().join("current.pem"))
+            .unwrap();
+        nix::unistd::mkfifo(&fx.root().join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let find = |rel: &str| {
+            let configured: SourcePath = fx.expand(&format!("{{root}}/{rel}")).parse().unwrap();
+            ResolvedSource::find(&configured)
+        };
+
+        let ResolvedSource::File(link) = find("current.pem").unwrap() else {
+            panic!("a link to a file is a file");
+        };
+        assert_eq!(link.name().unwrap(), "current.pem");
+        assert_eq!(link.into_path().as_path(), fx.root().join("v3.pem"));
+
+        assert!(matches!(
+            find("templates"),
+            Ok(ResolvedSource::Directory(_))
+        ));
+        assert!(matches!(find("absent"), Err(SecretError::SourceMissing(_))));
+        assert!(matches!(
+            find("pipe"),
+            Err(SecretError::UnsupportedSource(_))
+        ));
+    }
+}

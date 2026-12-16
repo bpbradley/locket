@@ -17,6 +17,8 @@ use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use clap::Args;
 use serde::de::DeserializeOwned;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 pub mod parsers;
 
@@ -26,8 +28,8 @@ pub enum ConfigError {
     #[error("failed to load configuration file: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("failed to parse TOML configuration: {0}")]
-    Parse(#[from] toml::de::Error),
+    #[error(transparent)]
+    Parse(#[from] TomlError),
 
     #[error("{0}")]
     Validation(String),
@@ -39,6 +41,56 @@ pub enum ConfigError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
+
+/// `toml` renders the offending source line, which can hold an inline
+/// secret. This keeps only the position and the message.
+#[derive(Debug)]
+pub struct TomlError {
+    file: PathBuf,
+    position: Option<Position>,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    line: usize,
+    column: usize,
+}
+
+impl Position {
+    fn of(offset: usize, content: &str) -> Option<Self> {
+        let before = content.get(..offset)?;
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        Some(Self {
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].chars().count() + 1,
+        })
+    }
+}
+
+impl TomlError {
+    fn new(file: &Path, content: &str, error: &toml::de::Error) -> Self {
+        Self {
+            file: file.to_path_buf(),
+            position: error
+                .span()
+                .and_then(|span| Position::of(span.start, content)),
+            message: error.message().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for TomlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid configuration in {:?}", self.file)?;
+        if let Some(Position { line, column }) = self.position {
+            write!(f, " at line {line}, column {column}")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+
+impl std::error::Error for TomlError {}
 
 impl From<String> for ConfigError {
     fn from(s: String) -> Self {
@@ -112,7 +164,9 @@ where
                 continue;
             }
             let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
-            let root: toml::Value = toml::from_str(&content).map_err(ConfigError::Parse)?;
+            let invalid =
+                |e: toml::de::Error| ConfigError::from(TomlError::new(path, &content, &e));
+            let root: toml::Value = toml::from_str(&content).map_err(invalid)?;
 
             let section = if let Some(name) = Self::section_name() {
                 root.get(name).cloned()
@@ -120,11 +174,11 @@ where
                 None
             };
 
-            let globals: T = root.try_into().map_err(ConfigError::Parse)?;
+            let globals: T = root.try_into().map_err(invalid)?;
             base = base.overlay(globals);
 
             if let Some(table) = section {
-                let layer: T = table.try_into().map_err(ConfigError::Parse)?;
+                let layer: T = table.try_into().map_err(invalid)?;
                 base = base.overlay(layer);
             }
         }

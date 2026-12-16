@@ -32,9 +32,8 @@
 //! `{ dst = "...", template = "..." }` or `{ dst = "...", file = "..." }`,
 //! which can express what the shorthand cannot.
 
-use crate::path::{AbsolutePath, CanonicalPath, PathError, RelPath, SourcePath};
-use crate::secrets::{MemSize, SecretError};
-use std::borrow::Cow;
+use crate::path::{AbsolutePath, PathError, RelPath};
+use crate::source::SourcePath;
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
@@ -95,7 +94,7 @@ pub enum DestError {
 }
 
 /// Where secret content comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Source {
     /// Inline template text, resolved through the provider at injection time.
     Inline(String),
@@ -120,74 +119,21 @@ impl Source {
     }
 }
 
+/// Inline text can hold secret material, so it never reaches debug output.
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline(_) => f.write_str("Inline(<redacted>)"),
+            Self::Disk(path) => f.debug_tuple("Disk").field(path).finish(),
+        }
+    }
+}
+
 fn source_path(path: &str) -> Result<SourcePath, BindingError> {
     path.parse().map_err(|e| match e {
         PathError::Empty => BindingError::EmptySource,
         other => BindingError::InvalidSource(other),
     })
-}
-
-/// Reader for fetching source content.
-pub struct SourceReader<'a> {
-    source: SourceRef<'a>,
-    max_size: MemSize,
-}
-
-enum SourceRef<'a> {
-    Disk(&'a CanonicalPath),
-    Inline(&'a str),
-}
-
-impl<'a> SourceReader<'a> {
-    pub fn disk(path: &'a CanonicalPath) -> Self {
-        Self {
-            source: SourceRef::Disk(path),
-            max_size: MemSize::MAX,
-        }
-    }
-
-    pub fn inline(template: &'a str) -> Self {
-        Self {
-            source: SourceRef::Inline(template),
-            max_size: MemSize::MAX,
-        }
-    }
-
-    /// Apply a maximum size limit (in bytes) to the read operation.
-    /// The reader buffers the entire source into memory, so consumers may
-    /// need this to bound memory usage.
-    pub fn limit(mut self, size: MemSize) -> Self {
-        self.max_size = size;
-        self
-    }
-
-    /// Fetches the content. A missing disk source yields `Ok(None)`: the
-    /// path existed when the plan was built, so absence here means it was
-    /// removed at runtime, which watch-mode callers tolerate.
-    ///
-    /// # Errors
-    /// Returns `SecretError::SourceTooLarge` if the file exceeds the
-    /// configured limit.
-    pub fn fetch(self) -> Result<Option<Cow<'a, str>>, SecretError> {
-        match self.source {
-            SourceRef::Disk(path) => match std::fs::metadata(path) {
-                Ok(meta) => {
-                    if meta.len() > self.max_size.bytes {
-                        return Err(SecretError::SourceTooLarge {
-                            path: path.to_path_buf(),
-                            size: meta.len(),
-                            limit: self.max_size.bytes,
-                        });
-                    }
-                    let content = std::fs::read_to_string(path).map_err(SecretError::Io)?;
-                    Ok(Some(Cow::Owned(content)))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(SecretError::Io(e)),
-            },
-            SourceRef::Inline(template) => Ok(Some(Cow::Borrowed(template))),
-        }
-    }
 }
 
 /// A destination namespace for bindings.

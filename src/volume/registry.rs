@@ -14,7 +14,7 @@ use crate::{
     error::LocketError,
     events::StoppableHandler,
     path::{AbsolutePath, CanonicalPath},
-    secrets::{InjectionPlan, SecretFileManager},
+    secrets::{InjectionPlan, SecretError, SecretFileManager},
     watch::FsWatcher,
 };
 use async_trait::async_trait;
@@ -154,11 +154,32 @@ impl VolumeRegistry {
         spec: &VolumeSpec,
         mountpoint: &AbsolutePath,
     ) -> Result<InjectionPlan, PluginError> {
+        Self::try_plan(spec, mountpoint)
+            .await?
+            .map_err(|e| PluginError::Validation(e.to_string()))
+    }
+
+    /// A source that is absent now may exist by mount time, so absence is
+    /// determined at provisioning time.
+    async fn accept(spec: &VolumeSpec, mountpoint: &AbsolutePath) -> Result<(), PluginError> {
+        match Self::try_plan(spec, mountpoint).await? {
+            Ok(_) => Ok(()),
+            Err(SecretError::SourceMissing(path)) => {
+                warn!(?path, "volume source does not exist yet");
+                Ok(())
+            }
+            Err(e) => Err(PluginError::Validation(e.to_string())),
+        }
+    }
+
+    async fn try_plan(
+        spec: &VolumeSpec,
+        mountpoint: &AbsolutePath,
+    ) -> Result<Result<InjectionPlan, SecretError>, PluginError> {
         let config = spec.manager_config(mountpoint.clone());
         tokio::task::spawn_blocking(move || InjectionPlan::new(config))
             .await
-            .map_err(|e| PluginError::Internal(format!("Join error: {e}")))?
-            .map_err(|e| PluginError::Validation(e.to_string()))
+            .map_err(|e| PluginError::Internal(format!("Join error: {e}")))
     }
 
     async fn saved_records(&self) -> Vec<VolumeRecord> {
@@ -380,7 +401,7 @@ impl VolumeDriver for VolumeRegistry {
     async fn create(&self, name: VolumeName, opts: DockerOptions) -> Result<(), PluginError> {
         let mountpoint = self.mountpoint(&name);
         let spec = self.settings(&opts)?;
-        Self::plan(&spec, &mountpoint).await?;
+        Self::accept(&spec, &mountpoint).await?;
 
         let mut lock = self.volumes.write().await;
         if lock.contains_key(&name) {

@@ -28,6 +28,7 @@ pub mod path;
 pub mod process;
 pub mod provider;
 pub mod secrets;
+pub mod source;
 pub mod template;
 #[cfg(test)]
 mod testing;

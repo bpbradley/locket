@@ -262,17 +262,41 @@ async fn creation_rejects_options_that_cannot_be_provisioned_safely() {
 }
 
 #[tokio::test]
+async fn a_source_that_does_not_exist_yet_fails_the_mount_not_the_creation() {
+    let host = Host::new();
+    let registry = host.start().await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret", "@{root}/templates/later")]),
+        )
+        .await
+        .unwrap();
+
+    let result = registry.mount(&app, &mount_id()).await;
+    assert!(
+        matches!(result, Err(PluginError::Validation(_))),
+        "{result:?}"
+    );
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+
+    host.fx.template("later", "arrived");
+    let mountpoint = registry.mount(&app, &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&mountpoint), tree([("later", "arrived")]));
+}
+
+#[tokio::test]
 async fn restored_volume_with_invalid_options_is_kept_but_never_provisioned() {
     let host = Host::new();
     let sentinel = host.fx.write("outside/sentinel", "original");
     host.save(&[
         ("good", &[("secret.key", "{{ test:key }}")]),
         ("legacy", LEGACY),
-        ("pending", &[("secret", "@{root}/templates/later")]),
     ]);
     let registry = host.start().await;
 
-    assert_eq!(listed(&registry).await, ["good", "legacy", "pending"]);
+    assert_eq!(listed(&registry).await, ["good", "legacy"]);
     assert_eq!(host.providers.requests(), 0);
 
     let good = registry.mount(&name("good"), &mount_id()).await.unwrap();
@@ -289,12 +313,6 @@ async fn restored_volume_with_invalid_options_is_kept_but_never_provisioned() {
     assert_eq!(host.mounter.mounts(), 1);
     assert_eq!(host.providers.requests(), 1);
 
-    let pending = name("pending");
-    assert!(registry.mount(&pending, &mount_id()).await.is_err());
-    host.fx.template("later", "arrived");
-    let mountpoint = registry.mount(&pending, &mount_id()).await.unwrap();
-    assert_eq!(Fixture::tree(&mountpoint), tree([("later", "arrived")]));
-
     registry
         .create(name("extra"), DockerOptions::new())
         .await
@@ -302,10 +320,7 @@ async fn restored_volume_with_invalid_options_is_kept_but_never_provisioned() {
     drop(registry);
     let registry = host.start().await;
 
-    assert_eq!(
-        listed(&registry).await,
-        ["extra", "good", "legacy", "pending"]
-    );
+    assert_eq!(listed(&registry).await, ["extra", "good", "legacy"]);
     assert_eq!(
         host.saved_options("legacy"),
         serde_json::to_value(host.options(LEGACY)).unwrap()
@@ -385,7 +400,6 @@ async fn volume_settings_reach_the_mount_and_the_injection() {
             host.options(&[
                 ("size", "2M"),
                 ("max-file-size", "16"),
-                ("inject-failure-policy", "error"),
                 ("secret.big", "@{root}/templates/big"),
             ]),
         )
@@ -394,8 +408,6 @@ async fn volume_settings_reach_the_mount_and_the_injection() {
 
     let result = registry.mount(&name("app"), &mount_id()).await;
 
-    // Under the default passthrough policy an oversized source is skipped
-    // and the mount succeeds, so the failure shows both settings arrived.
     assert!(
         matches!(
             result,

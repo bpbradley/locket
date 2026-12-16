@@ -5,11 +5,12 @@
 //! fetches them, and constructs a `HashMap` translating references to boxed SecretStrings,
 //! which can be exposed by the caller for process injection.
 
-use crate::binding::{Binding, BindingError, EnvKey, EnvKeyError, EnvSecret, Source, SourceReader};
+use crate::binding::{Binding, BindingError, EnvKey, EnvKeyError, EnvSecret, Source};
 use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::{SecretReference, SecretsProvider};
 use crate::secrets::MemSize;
 use crate::secrets::SecretError;
+use crate::source::{self, ResolvedFile};
 use crate::template::Template;
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
@@ -24,8 +25,11 @@ pub enum EnvError {
     #[error("provider error: {0}")]
     Provider(#[from] crate::provider::ProviderError),
 
-    #[error("dotenv parse error: {0}")]
-    Parse(String),
+    #[error("invalid dotenv syntax in {file:?}, at character {index} of the offending line")]
+    Syntax {
+        file: std::path::PathBuf,
+        index: usize,
+    },
 
     #[error("binding error: {0}")]
     Binding(#[from] BindingError),
@@ -74,9 +78,11 @@ impl EnvPlan {
                         src: Source::Disk(path),
                     } => EnvInput::File {
                         key: dst,
-                        path: path.canonicalize()?,
+                        path: ResolvedFile::find(&path)?.into_path(),
                     },
-                    Binding::Anonymous(path) => EnvInput::Dotenv(path.canonicalize()?),
+                    Binding::Anonymous(path) => {
+                        EnvInput::Dotenv(ResolvedFile::find(&path)?.into_path())
+                    }
                 })
             })
             .collect::<Result<_, EnvError>>()?;
@@ -102,21 +108,17 @@ impl EnvPlan {
                     values.insert(key.clone(), template.clone());
                 }
                 EnvInput::File { key, path } => {
-                    match SourceReader::disk(path).limit(limit).fetch()? {
-                        Some(content) => {
-                            values.insert(key.clone(), content.into_owned());
-                        }
-                        None => missing(path),
+                    if let Some(content) = read(path, limit)? {
+                        values.insert(key.clone(), content);
                     }
                 }
                 EnvInput::Dotenv(path) => {
-                    let Some(content) = SourceReader::disk(path).limit(limit).fetch()? else {
-                        missing(path);
+                    let Some(content) = read(path, limit)? else {
                         continue;
                     };
                     let cursor = std::io::Cursor::new(content.as_bytes());
                     for item in dotenvy::from_read_iter(cursor) {
-                        let (key, value) = item.map_err(|e| EnvError::Parse(e.to_string()))?;
+                        let (key, value) = item.map_err(|e| syntax_error(path, e))?;
                         let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
                             key,
                             file: path.to_path_buf(),
@@ -247,6 +249,50 @@ fn wrap_all(map: HashMap<EnvKey, String>) -> HashMap<EnvKey, SecretString> {
         .collect()
 }
 
-fn missing(path: &CanonicalPath) {
-    tracing::warn!(source = %path, "env source missing; its variables are omitted");
+/// Reports a dotenv failure without the offending line, which `dotenvy`
+/// includes in its own message and which can hold a secret.
+fn syntax_error(file: &CanonicalPath, error: dotenvy::Error) -> EnvError {
+    match error {
+        dotenvy::Error::LineParse(_, index) => EnvError::Syntax {
+            file: file.to_path_buf(),
+            index,
+        },
+        dotenvy::Error::Io(e) => SecretError::Io(e).into(),
+        _ => SecretError::Parse(format!("could not read dotenv file {file}")).into(),
+    }
+}
+
+/// Reads an env input. A file that has disappeared since the plan was built
+/// contributes nothing.
+fn read(path: &CanonicalPath, limit: MemSize) -> Result<Option<String>, SecretError> {
+    match source::read(path, limit) {
+        Ok(content) => Ok(Some(content)),
+        Err(SecretError::SourceMissing(_)) => {
+            tracing::warn!(source = %path, "env source missing; its variables are omitted");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fixture, MockProvider};
+
+    #[tokio::test]
+    async fn dotenv_syntax_errors_do_not_quote_the_line() {
+        let fx = Fixture::new();
+        let file = fx.write("app.env", "GOOD=1\nBAD='inline-marker\n");
+        let binding = format!("@{}", file.display()).parse().unwrap();
+        let plan = EnvPlan::new(vec![binding]).unwrap();
+
+        let error = EnvManager::new(plan, Arc::new(MockProvider::default()))
+            .resolve()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, EnvError::Syntax { .. }), "{error:?}");
+        assert!(!error.to_string().contains("inline-marker"), "{error}");
+    }
 }

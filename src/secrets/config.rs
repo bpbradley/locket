@@ -59,7 +59,7 @@ impl SecretManagerConfig {
 pub enum InjectFailurePolicy {
     /// Failures are treated as errors and will abort the process
     Error,
-    /// On failure, copy the unmodified secret to destination
+    /// If the provider cannot resolve a secret, write its source to the destination unresolved. Any other failure is an error
     #[default]
     Passthrough,
     /// On failure, ignore the secret and log a warning
