@@ -1,5 +1,4 @@
 use crate::binding::FileSecret;
-use crate::config::parsers::polymorphic_vec;
 use crate::path::AbsolutePath;
 use crate::secrets::MemSize;
 use crate::write::{FileWriter, FileWriterArgs};
@@ -107,7 +106,11 @@ pub struct SecretManagerArgs {
         value_delimiter = '\n',
         hide_env_values = true
     )]
-    #[serde(alias = "secret", deserialize_with = "polymorphic_vec", default)]
+    #[serde(
+        alias = "secret",
+        deserialize_with = "crate::binding::bindings",
+        default
+    )]
     #[locket(docs = "
         TOML syntax supports string list, table, or structured forms:
         List form (CLI grammar):

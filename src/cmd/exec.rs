@@ -1,10 +1,10 @@
 use crate::cmd::config::exec::ExecConfig;
 use crate::{
     binding::EnvSecret,
-    env::EnvManager,
+    env::{EnvManager, EnvPlan},
     error::LocketError,
     events::{EventHandler, FsEvent, HandlerError},
-    path::{AbsolutePath, CanonicalPath},
+    path::AbsolutePath,
     process::ProcessManager,
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
@@ -27,11 +27,15 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
 /// Nothing on disk has changed when this fails.
 async fn preflight(
     manager: SecretManagerConfig,
-    env: &[EnvSecret],
-) -> Result<InjectionPlan, SecretError> {
-    let env_inputs: Vec<CanonicalPath> = env.iter().filter_map(EnvSecret::path).cloned().collect();
-
-    tokio::task::spawn_blocking(move || InjectionPlan::new(manager)?.protect(&env_inputs)).await?
+    env: Vec<EnvSecret>,
+) -> Result<(InjectionPlan, EnvPlan), LocketError> {
+    tokio::task::spawn_blocking(move || {
+        let env = EnvPlan::new(env)?;
+        let plan = InjectionPlan::new(manager)?.protect(env.files())?;
+        Ok((plan, env))
+    })
+    .await
+    .map_err(SecretError::Task)?
 }
 
 pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
@@ -39,11 +43,11 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     env_secrets.extend(config.env_files);
 
     let max_file_size = config.manager.max_file_size;
-    let plan = preflight(config.manager, &env_secrets).await?;
+    let (plan, env) = preflight(config.manager, env_secrets).await?;
 
     let provider = config.provider.build().await?;
 
-    let env_manager = EnvManager::new(env_secrets, provider.clone()).with_limit(max_file_size);
+    let env_manager = EnvManager::new(env, provider.clone()).with_limit(max_file_size);
 
     let interactive = config.interactive.unwrap_or(!config.watch);
     let command = config.cmd;

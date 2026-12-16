@@ -84,6 +84,7 @@ impl LocketExitCode {
                 locket::env::EnvError::Provider(_) => sysexits::ExitCode::Unavailable.into(),
                 locket::env::EnvError::Parse(_) => sysexits::ExitCode::DataErr.into(),
                 locket::env::EnvError::Binding(_) => sysexits::ExitCode::Usage.into(),
+                locket::env::EnvError::InvalidKey { .. } => sysexits::ExitCode::DataErr.into(),
                 locket::env::EnvError::Join(_) => sysexits::ExitCode::Software.into(),
             },
 

@@ -12,6 +12,9 @@ A source can be:
 - A file on disk containing secret templates (`@/path/to/file.yaml`)
 - A directory on disk containing template files (`@/path/to/dir/`, file destinations only)
 
+Whitespace around the destination is ignored. The source is used exactly as written.
+A relative path after `@` is resolved against the working directory.
+
 ## File destinations (`inject`, `exec`, `volume`)
 
 Relative destinations are placed inside `--out` (shown as `$out` below, default `/run/secrets/locket`).
@@ -81,15 +84,24 @@ secrets = [
 ]
 ```
 
-Table form maps destinations directly to sources:
+Table form maps destinations directly to sources. Every key is a destination, and a value starting with `@` is a path on disk:
 
 ```toml
 [secrets]
 db_pass = "{{ op://.. }}"
 "db/db_pass" = "{{ op://.. }}"
+"certs/" = "@/tpl/cert.pem"
 ```
 
-A structured entry takes `dst` (optional when using `file`) and exactly one of `template` or `file`. `template` is always treated as literal text with no `@` handling, which makes it useful when a value starts with `@` or a destination contains `=`.
+A table has no order and cannot name one destination twice. Use the list form when order matters.
+
+A structured entry takes `dst` (optional when using `file`) and exactly one of `template` or `file`. `template` is always treated as literal text with no `@` handling, which makes it useful when a value starts with `@` or a destination contains `=`. Structured entries belong in a list. In the table form, `dst`, `template` and `file` are ordinary destination names:
+
+```toml
+[[secrets]]
+dst = "motd"
+template = "@everyone: deploys are frozen"
+```
 
 ### Volume `driver_opts`
 

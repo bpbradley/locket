@@ -27,10 +27,43 @@ use std::str::FromStr;
 pub struct AbsolutePath(PathBuf);
 
 impl TryFrom<String> for AbsolutePath {
-    type Error = String;
+    type Error = PathError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
         s.parse()
+    }
+}
+
+/// Lexical failures. Nothing here depends on what exists on disk.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("path is empty")]
+    Empty,
+
+    #[error("path contains a NUL byte")]
+    Nul,
+
+    #[error("path cannot contain `..`")]
+    ParentDir,
+
+    #[error("path must be relative")]
+    NotRelative,
+
+    #[error("path is not valid UTF-8")]
+    NotUtf8,
+
+    #[error("relative path cannot be anchored, the working directory is unavailable: {0}")]
+    WorkingDir(std::io::ErrorKind),
+}
+
+fn well_formed(path: &Path) -> Result<(), PathError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        Err(PathError::Empty)
+    } else if bytes.contains(&0) {
+        Err(PathError::Nul)
+    } else {
+        Ok(())
     }
 }
 
@@ -38,8 +71,17 @@ impl AbsolutePath {
     pub fn into_inner(self) -> PathBuf {
         self.0
     }
+    /// For paths already known to be well formed. Text from outside goes
+    /// through [`Self::try_new`].
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self(path.as_ref().absolute())
+    }
+    pub fn try_new(path: impl AsRef<Path>) -> Result<Self, PathError> {
+        let path = path.as_ref();
+        well_formed(path)?;
+        std::path::absolute(path)
+            .map(|anchored| Self(anchored.clean()))
+            .map_err(|e| PathError::WorkingDir(e.kind()))
     }
     /// Accepts `path` only if it is already absolute; relative input
     /// yields `None` instead of being anchored to the working directory.
@@ -141,6 +183,51 @@ impl CanonicalPath {
 impl From<CanonicalPath> for AbsolutePath {
     fn from(canon: CanonicalPath) -> Self {
         Self(canon.0)
+    }
+}
+
+/// The path of a source on disk, exactly as configured.
+///
+/// Validation is lexical. Existence, file kind and link targets are decided
+/// when a plan is built, so parsing never touches the disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourcePath(PathBuf);
+
+impl SourcePath {
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, PathError> {
+        let path = path.into();
+        well_formed(&path)?;
+        Ok(Self(path))
+    }
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn to_str(&self) -> Result<&str, PathError> {
+        self.0.to_str().ok_or(PathError::NotUtf8)
+    }
+    /// Finds the file or directory this path currently names.
+    pub fn canonicalize(&self) -> Result<CanonicalPath, SecretError> {
+        CanonicalPath::try_new(&self.0)
+    }
+}
+
+impl FromStr for SourcePath {
+    type Err = PathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl AsRef<Path> for SourcePath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SourcePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
@@ -258,34 +345,28 @@ impl RelPath {
 }
 
 impl FromStr for RelPath {
-    type Err = String;
+    type Err = PathError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.contains('\0') {
-            return Err("path cannot contain null bytes".to_string());
-        }
+        well_formed(Path::new(s))?;
         let mut cleaned = PathBuf::new();
         for component in Path::new(s).components() {
             match component {
                 Component::Normal(part) => cleaned.push(part),
                 Component::CurDir => {}
-                Component::ParentDir => {
-                    return Err(format!("path '{s}' cannot contain '..' components"));
-                }
-                Component::RootDir | Component::Prefix(..) => {
-                    return Err(format!("path '{s}' must be relative"));
-                }
+                Component::ParentDir => return Err(PathError::ParentDir),
+                Component::RootDir | Component::Prefix(..) => return Err(PathError::NotRelative),
             }
         }
         if cleaned.as_os_str().is_empty() {
-            return Err("path cannot be empty".to_string());
+            return Err(PathError::Empty);
         }
         Ok(RelPath(cleaned))
     }
 }
 
 impl TryFrom<String> for RelPath {
-    type Error = String;
+    type Error = PathError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
         s.parse()
@@ -387,14 +468,14 @@ impl std::fmt::Display for AbsolutePath {
 }
 
 impl FromStr for AbsolutePath {
-    type Err = String;
+    type Err = PathError;
 
     // Relative CLI/config input resolves against the working directory,
     // matching standard command-line behavior (`--config ./locket.toml`).
     // Inputs whose base directory must not be assumed go through
     // [`AbsolutePath::strict`] at their call sites instead.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(AbsolutePath(Path::new(s).absolute()))
+        Self::try_new(s)
     }
 }
 

@@ -5,8 +5,8 @@
 //! fetches them, and constructs a `HashMap` translating references to boxed SecretStrings,
 //! which can be exposed by the caller for process injection.
 
-use crate::binding::{Binding, BindingError, EnvKey, EnvSecret, SourceReader};
-use crate::path::AbsolutePath;
+use crate::binding::{Binding, BindingError, EnvKey, EnvKeyError, EnvSecret, Source, SourceReader};
+use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::{SecretReference, SecretsProvider};
 use crate::secrets::MemSize;
 use crate::secrets::SecretError;
@@ -30,13 +30,111 @@ pub enum EnvError {
     #[error("binding error: {0}")]
     Binding(#[from] BindingError),
 
+    #[error("invalid variable name '{key}' in {file:?}: {source}")]
+    InvalidKey {
+        key: String,
+        file: std::path::PathBuf,
+        #[source]
+        source: EnvKeyError,
+    },
+
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
 
+/// One source of environment variables, with its disk path resolved.
+#[derive(Clone)]
+enum EnvInput {
+    Inline { key: EnvKey, template: String },
+    File { key: EnvKey, path: CanonicalPath },
+    Dotenv(CanonicalPath),
+}
+
+/// The environment inputs of one invocation, in the order they apply.
+///
+/// Building a plan finds every configured file on disk. It needs no
+/// provider and resolves nothing.
+#[derive(Clone)]
+pub struct EnvPlan {
+    inputs: Vec<EnvInput>,
+}
+
+impl EnvPlan {
+    pub fn new(secrets: Vec<EnvSecret>) -> Result<Self, EnvError> {
+        let inputs = secrets
+            .into_iter()
+            .map(|secret| {
+                Ok(match secret.into_binding() {
+                    Binding::Bound {
+                        dst,
+                        src: Source::Inline(template),
+                    } => EnvInput::Inline { key: dst, template },
+                    Binding::Bound {
+                        dst,
+                        src: Source::Disk(path),
+                    } => EnvInput::File {
+                        key: dst,
+                        path: path.canonicalize()?,
+                    },
+                    Binding::Anonymous(path) => EnvInput::Dotenv(path.canonicalize()?),
+                })
+            })
+            .collect::<Result<_, EnvError>>()?;
+
+        Ok(Self { inputs })
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &CanonicalPath> {
+        self.inputs.iter().filter_map(|input| match input {
+            EnvInput::File { path, .. } | EnvInput::Dotenv(path) => Some(path),
+            EnvInput::Inline { .. } => None,
+        })
+    }
+
+    /// Reads every input into raw, unresolved values. Later inputs
+    /// override earlier ones.
+    fn read(&self, limit: MemSize) -> Result<HashMap<EnvKey, String>, EnvError> {
+        let mut values = HashMap::new();
+
+        for input in &self.inputs {
+            match input {
+                EnvInput::Inline { key, template } => {
+                    values.insert(key.clone(), template.clone());
+                }
+                EnvInput::File { key, path } => {
+                    match SourceReader::disk(path).limit(limit).fetch()? {
+                        Some(content) => {
+                            values.insert(key.clone(), content.into_owned());
+                        }
+                        None => missing(path),
+                    }
+                }
+                EnvInput::Dotenv(path) => {
+                    let Some(content) = SourceReader::disk(path).limit(limit).fetch()? else {
+                        missing(path);
+                        continue;
+                    };
+                    let cursor = std::io::Cursor::new(content.as_bytes());
+                    for item in dotenvy::from_read_iter(cursor) {
+                        let (key, value) = item.map_err(|e| EnvError::Parse(e.to_string()))?;
+                        let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
+                            key,
+                            file: path.to_path_buf(),
+                            source,
+                        })?;
+                        values.insert(key, value);
+                    }
+                }
+            }
+        }
+
+        Ok(values)
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvManager {
-    secrets: Vec<EnvSecret>,
+    plan: EnvPlan,
     provider: Arc<dyn SecretsProvider>,
     limit: MemSize,
 }
@@ -50,10 +148,10 @@ pub struct EnvManager {
 /// 4. Batch fetching the secrets from the provider.
 /// 5. Returning a fully resolved map of environment variables safe for injection.
 impl EnvManager {
-    /// Create a new manager for a specific set of secret sources.
-    pub fn new(secrets: Vec<EnvSecret>, provider: Arc<dyn SecretsProvider>) -> Self {
+    /// Create a new manager for a planned set of environment inputs.
+    pub fn new(plan: EnvPlan, provider: Arc<dyn SecretsProvider>) -> Self {
         Self {
-            secrets,
+            plan,
             provider,
             limit: MemSize::MAX,
         }
@@ -71,15 +169,17 @@ impl EnvManager {
     /// on `.env` files, ensuring the process environment can be updated if the source changes.
     /// This will return all paths that were registered with the manager, even if they no longer exist.
     pub fn files(&self) -> Vec<AbsolutePath> {
-        self.secrets
-            .iter()
-            .filter_map(|s| s.path().map(|p| AbsolutePath::from(p.clone())))
+        self.plan
+            .files()
+            .map(|path| AbsolutePath::from(path.clone()))
             .collect()
     }
 
     /// Checks if a specific path is tracked by this manager.
     pub fn tracks(&self, path: &AbsolutePath) -> bool {
-        self.files().iter().any(|p| p == path)
+        self.plan
+            .files()
+            .any(|file| file.as_path() == path.as_path())
     }
 
     /// Resolves the current environment state into a map of secure strings.
@@ -95,41 +195,9 @@ impl EnvManager {
     /// # Errors
     /// Returns `EnvError` if file reading fails, parsing fails, or the provider encounters an error.
     pub async fn resolve(&self) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
-        let secrets = self.secrets.clone();
+        let plan = self.plan.clone();
         let limit = self.limit;
-        let map = tokio::task::spawn_blocking(move || {
-            let mut inner: HashMap<EnvKey, String> = HashMap::new();
-            for secret in &secrets {
-                match secret.binding() {
-                    Binding::Bound { dst, src } => {
-                        let value = match src.read().limit(limit).fetch()? {
-                            Some(content) => content.into_owned(),
-                            None => {
-                                missing(secret);
-                                continue;
-                            }
-                        };
-                        inner.insert(dst.clone(), value);
-                    }
-                    Binding::Anonymous(path) => {
-                        let content = match SourceReader::disk(path).limit(limit).fetch()? {
-                            Some(c) => c,
-                            None => {
-                                missing(secret);
-                                continue;
-                            }
-                        };
-                        let cursor = std::io::Cursor::new(content.as_bytes());
-                        for item in dotenvy::from_read_iter(cursor) {
-                            let (k, v) = item.map_err(|e| EnvError::Parse(e.to_string()))?;
-                            inner.insert(EnvKey::new(&k)?, v);
-                        }
-                    }
-                }
-            }
-            Ok::<HashMap<EnvKey, String>, EnvError>(inner)
-        })
-        .await??;
+        let map = tokio::task::spawn_blocking(move || plan.read(limit)).await??;
         let mut references = HashSet::new();
 
         for v in map.values() {
@@ -179,6 +247,6 @@ fn wrap_all(map: HashMap<EnvKey, String>) -> HashMap<EnvKey, SecretString> {
         .collect()
 }
 
-fn missing(secret: &EnvSecret) {
-    tracing::warn!(source = %secret, "env source missing; its variables are omitted");
+fn missing(path: &CanonicalPath) {
+    tracing::warn!(source = %path, "env source missing; its variables are omitted");
 }

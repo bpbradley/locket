@@ -3,7 +3,7 @@
 //! The health is determined by the presence of a "ready" status file,
 //! which is created when all secrets have been successfully materialized.
 //! If the file is absent, the sidecar is considered unhealthy.
-use crate::path::AbsolutePath;
+use crate::path::{AbsolutePath, PathError};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use thiserror::Error;
@@ -34,18 +34,18 @@ impl Default for StatusFile {
 }
 
 impl TryFrom<String> for StatusFile {
-    type Error = String;
+    type Error = PathError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Ok(Self(s.try_into()?))
+        s.parse()
     }
 }
 
 impl FromStr for StatusFile {
-    type Err = String;
+    type Err = PathError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(StatusFile(AbsolutePath::from_str(s)?))
+        s.parse().map(StatusFile)
     }
 }
 

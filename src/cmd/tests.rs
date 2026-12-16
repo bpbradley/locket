@@ -71,8 +71,8 @@ fn sources(secrets: &[FileSecret]) -> Vec<String> {
 
 #[test]
 fn repeated_flags_each_add_one_binding_and_keep_commas() {
-    let config = inject(&["--secret", "list=a,b", "--secret", "other=c"], &[]).unwrap();
-    assert_eq!(sources(&config.manager.secrets), ["a,b", "c"]);
+    let config = inject(&["--secret", "list=a,b", "--secret", "other= c  "], &[]).unwrap();
+    assert_eq!(sources(&config.manager.secrets), ["a,b", " c  "]);
 }
 
 #[test]

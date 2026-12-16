@@ -1,6 +1,5 @@
 use super::types::MountFlags;
 use crate::binding::{FileSecret, VolumeSecret};
-use crate::config::parsers::polymorphic_vec;
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::ProviderArgs;
@@ -78,7 +77,11 @@ pub struct VolumeArgs {
         value_delimiter = '\n',
         hide_env_values = true
     )]
-    #[serde(default, deserialize_with = "polymorphic_vec", alias = "secret")]
+    #[serde(
+        default,
+        deserialize_with = "crate::binding::bindings",
+        alias = "secret"
+    )]
     pub secrets: Vec<VolumeSecret>,
 
     /// Default behavior for file watching.

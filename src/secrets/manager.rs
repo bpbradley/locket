@@ -45,7 +45,7 @@ impl LoweredBindings {
         out: &AbsolutePath,
         max_file_size: MemSize,
     ) -> Result<Self, SecretError> {
-        let mut plan = Self {
+        let mut lowered = Self {
             literals: Vec::new(),
             pinned: Vec::new(),
             mappings: Vec::new(),
@@ -53,38 +53,45 @@ impl LoweredBindings {
 
         for secret in secrets {
             match secret.binding() {
-                Binding::Bound { dst, src } => match src {
-                    Source::Inline(template) => {
-                        plan.literals
-                            .push(SecretFile::literal(template.clone(), dst.resolve(out)));
-                    }
-                    Source::Disk(path) if path.is_dir() => {
-                        plan.mappings
-                            .push(PathMapping::new(path.clone(), dst.resolve(out)));
-                    }
-                    Source::Disk(path) => {
-                        let dest = match dst.kind() {
-                            DestKind::File => dst.resolve(out),
-                            DestKind::Dir => dst.resolve(out).join(derive_filename(path)?),
-                        };
-                        plan.pinned
-                            .push(SecretFile::from_file(path.clone(), dest, max_file_size));
-                    }
-                },
-                Binding::Anonymous(path) => {
-                    if path.is_dir() {
-                        plan.mappings
-                            .push(PathMapping::new(path.clone(), out.clone()));
+                Binding::Bound {
+                    dst,
+                    src: Source::Inline(template),
+                } => lowered
+                    .literals
+                    .push(SecretFile::literal(template.clone(), dst.resolve(out))),
+                Binding::Bound {
+                    dst,
+                    src: Source::Disk(path),
+                } => {
+                    let source = path.canonicalize()?;
+                    let root = dst.resolve(out);
+                    if source.is_dir() {
+                        lowered.mappings.push(PathMapping::new(source, root));
                     } else {
-                        let dest = out.join(derive_filename(path)?);
-                        plan.pinned
-                            .push(SecretFile::from_file(path.clone(), dest, max_file_size));
+                        let dest = match dst.kind() {
+                            DestKind::File => root,
+                            DestKind::Dir => root.join(derive_filename(&source)?),
+                        };
+                        lowered
+                            .pinned
+                            .push(SecretFile::from_file(source, dest, max_file_size));
+                    }
+                }
+                Binding::Anonymous(path) => {
+                    let source = path.canonicalize()?;
+                    if source.is_dir() {
+                        lowered.mappings.push(PathMapping::new(source, out.clone()));
+                    } else {
+                        let dest = out.join(derive_filename(&source)?);
+                        lowered
+                            .pinned
+                            .push(SecretFile::from_file(source, dest, max_file_size));
                     }
                 }
             }
         }
 
-        Ok(plan)
+        Ok(lowered)
     }
 
     /// Rejects two bindings sharing one source path.

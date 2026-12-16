@@ -37,6 +37,7 @@ async fn bindings_materialize_at_their_destinations() {
         &[
             "db/pass={{ test:pass }}",
             "csv=a,b,{{ test:user }}",
+            "padded= kept as written  ",
             "{root}/abs/exact={{ test:user }}",
             "renamed=@{root}/templates/key.pem",
             "certs/=@{root}/templates/cert.pem",
@@ -52,6 +53,7 @@ async fn bindings_materialize_at_their_destinations() {
         tree([
             ("db/pass", "hunter2"),
             ("csv", "a,b,admin"),
+            ("padded", " kept as written  "),
             ("renamed", "hunter2"),
             ("certs/cert.pem", "certificate"),
             ("tree/config.yaml", "user: admin"),

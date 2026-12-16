@@ -82,11 +82,7 @@ pub struct ExecArgs {
         help_heading = None,
         action = clap::ArgAction::Append,
     )]
-    #[serde(
-        alias = "env",
-        default,
-        deserialize_with = "crate::config::parsers::polymorphic_vec"
-    )]
+    #[serde(alias = "env", default, deserialize_with = "crate::binding::bindings")]
     #[locket(docs = "
         TOML syntax supports list of strings or map form:
         List form:

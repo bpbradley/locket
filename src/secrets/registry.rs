@@ -3,9 +3,9 @@
 //! This module defines the `SecretFileRegistry`, which maintains
 //! a mapping of secret source files to their intended output destinations
 //! based on configured path mappings and `SecretFile` definitions.
-use crate::binding::Source;
 use crate::path::{AbsolutePath, CanonicalPath};
-use crate::secrets::{MemSize, SecretError, file::SecretFile};
+use crate::secrets::file::{FileSource, SecretFile};
+use crate::secrets::{MemSize, SecretError};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -74,7 +74,7 @@ impl SecretFileRegistry {
         let mut pinned = HashMap::new();
 
         for s in secrets {
-            if let Source::Disk(p) = s.source() {
+            if let FileSource::Disk(p) = s.source() {
                 // TODO: Source should ideally carry the logical AbsolutePath
                 // to support pinning symlinks correctly. For now, we use the
                 // canonical path as the key.
@@ -412,7 +412,7 @@ mod tests {
 
         // Check that the removed file is indeed f_a
         // We check the source because SecretFile stores canonical paths
-        if let Source::Disk(p) = removed[0].source() {
+        if let FileSource::Disk(p) = removed[0].source() {
             assert_eq!(p, &f_a.canonicalize().unwrap());
         }
 
