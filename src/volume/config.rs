@@ -120,10 +120,13 @@ pub struct VolumeArgs {
 
 impl VolumeSpec {
     pub fn manager_config(&self, mountpoint: AbsolutePath) -> SecretManagerConfig {
-        SecretManagerConfig::default()
-            .with_secrets(self.secrets.iter().cloned().map(FileSecret::from).collect())
-            .with_writer(self.writer.clone())
-            .with_outdir(mountpoint)
+        SecretManagerConfig {
+            secrets: self.secrets.iter().cloned().map(FileSecret::from).collect(),
+            out: mountpoint,
+            inject_failure_policy: self.inject_failure_policy,
+            max_file_size: self.max_file_size,
+            writer: self.writer.clone(),
+        }
     }
 }
 

@@ -244,6 +244,9 @@ impl VolumeRegistry {
             .ok_or(PluginError::NotFound)
     }
 
+    /// A mount acquired by this attempt is released again if a later step
+    /// fails. A mount that was already present is left alone, since containers
+    /// may be using it.
     async fn provision(&self, vol: &Volume) -> Result<ActiveResources, PluginError> {
         let spec = self.settings(&vol.record.options)?;
         let plan = Self::plan(&spec, &vol.mountpoint).await?;
@@ -253,21 +256,39 @@ impl VolumeRegistry {
         let newly_mounted = !self.mounter.is_mounted(&vol.mountpoint).await;
         if newly_mounted {
             self.mounter.mount(&vol.mountpoint, &spec.mount).await?;
-            if let Some(owner) = spec.writer.get_user() {
-                self.mounter.chown(&vol.mountpoint, *owner).await?;
-            }
+        }
+
+        let served = self
+            .serve(&spec, plan, &vol.mountpoint, newly_mounted)
+            .await;
+
+        match served {
+            Err(cause) if newly_mounted => match self.mounter.unmount(&vol.mountpoint).await {
+                Ok(()) => Err(cause),
+                Err(cleanup) => Err(PluginError::Rollback {
+                    cause: Box::new(cause),
+                    cleanup: Box::new(cleanup),
+                }),
+            },
+            served => served,
+        }
+    }
+
+    async fn serve(
+        &self,
+        spec: &VolumeSpec,
+        plan: InjectionPlan,
+        mountpoint: &AbsolutePath,
+        newly_mounted: bool,
+    ) -> Result<ActiveResources, PluginError> {
+        if newly_mounted && let Some(owner) = spec.writer.get_user() {
+            self.mounter.chown(mountpoint, *owner).await?;
         }
 
         let provider = self.providers.provider(&spec.provider).await?;
         let manager = SecretFileManager::from_plan(plan, provider);
 
-        if let Err(e) = manager.inject_all().await {
-            error!("Injection failed: {}", e);
-            if newly_mounted {
-                let _ = self.mounter.unmount(&vol.mountpoint).await;
-            }
-            return Err(PluginError::Locket(LocketError::Secret(e)));
-        }
+        manager.inject_all().await.map_err(LocketError::Secret)?;
 
         let watcher = spec.watch.then(|| {
             let token = CancellationToken::new();

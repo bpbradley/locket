@@ -168,6 +168,7 @@ impl InjectionPlan {
 
     /// Rejects the plan if it writes over `inputs`, files the same
     /// invocation reads for another purpose.
+    #[cfg(feature = "exec")]
     pub(crate) fn protect<'a>(
         mut self,
         inputs: impl IntoIterator<Item = &'a CanonicalPath>,

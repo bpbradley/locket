@@ -10,13 +10,14 @@ use super::registry::VolumeRegistry;
 use super::types::{DockerOptions, MountId, VolumeName};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
-use crate::provider::{ProviderArgs, SecretsProvider};
+use crate::provider::{ProviderArgs, ProviderError, SecretsProvider};
+use crate::secrets::{MemSize, SecretError};
 use crate::testing::{Fixture, MockProvider, tree};
 use crate::write::FsOwner;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Tracks which directories count as mounted. It outlives a registry, the
@@ -25,11 +26,18 @@ use std::sync::{Arc, Mutex};
 struct FakeMounter {
     mounted: Mutex<HashSet<PathBuf>>,
     mounts: AtomicUsize,
+    capacity: Mutex<Option<MemSize>>,
+    fail_chown: AtomicBool,
+    fail_unmount: AtomicBool,
 }
 
 impl FakeMounter {
     fn mounts(&self) -> usize {
         self.mounts.load(Ordering::SeqCst)
+    }
+
+    fn capacity(&self) -> Option<MemSize> {
+        *self.capacity.lock().unwrap()
     }
 
     fn holds(&self, target: &Path) -> bool {
@@ -45,17 +53,24 @@ impl FakeMounter {
 
 #[async_trait]
 impl Mounter for FakeMounter {
-    async fn mount(&self, target: &AbsolutePath, _: &MountConfig) -> Result<(), PluginError> {
+    async fn mount(&self, target: &AbsolutePath, config: &MountConfig) -> Result<(), PluginError> {
         self.mounts.fetch_add(1, Ordering::SeqCst);
+        *self.capacity.lock().unwrap() = Some(config.size);
         self.leave_mounted(target);
         Ok(())
     }
 
     async fn chown(&self, _: &AbsolutePath, _: FsOwner) -> Result<(), PluginError> {
-        Ok(())
+        match self.fail_chown.load(Ordering::SeqCst) {
+            true => Err(PluginError::Internal("chown refused".into())),
+            false => Ok(()),
+        }
     }
 
     async fn unmount(&self, target: &AbsolutePath) -> Result<(), PluginError> {
+        if self.fail_unmount.load(Ordering::SeqCst) {
+            return Err(PluginError::Internal("target is busy".into()));
+        }
         self.mounted.lock().unwrap().remove(target.as_path());
         let _ = std::fs::remove_dir_all(target);
         Ok(())
@@ -69,6 +84,7 @@ impl Mounter for FakeMounter {
 struct FakeProviders {
     provider: Arc<MockProvider>,
     requests: AtomicUsize,
+    unavailable: AtomicBool,
 }
 
 impl FakeProviders {
@@ -81,6 +97,9 @@ impl FakeProviders {
 impl ProviderSource for FakeProviders {
     async fn provider(&self, _: &ProviderArgs) -> Result<Arc<dyn SecretsProvider>, LocketError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(ProviderError::Network("provider unavailable".into()).into());
+        }
         Ok(self.provider.clone())
     }
 }
@@ -103,6 +122,7 @@ impl Host {
             providers: Arc::new(FakeProviders {
                 provider: Arc::new(MockProvider::new([("test:key", "value")])),
                 requests: AtomicUsize::new(0),
+                unavailable: AtomicBool::new(false),
             }),
         }
     }
@@ -294,28 +314,31 @@ async fn restored_volume_with_invalid_options_is_kept_but_never_provisioned() {
 
 #[tokio::test]
 async fn a_mount_is_released_when_its_last_consumer_leaves_even_after_a_restart() {
-    let host = Host::new();
-    let registry = host.start().await;
-    let app = name("app");
-    registry
-        .create(
-            app.clone(),
-            host.options(&[("secret.key", "{{ test:key }}")]),
-        )
-        .await
-        .unwrap();
-    let [first, second] = ["first", "second"].map(|id| MountId::new(id).unwrap());
-    registry.mount(&app, &first).await.unwrap();
-    registry.mount(&app, &second).await.unwrap();
-    let mountpoint = host.mountpoint("app");
+    for resumes in [true, false] {
+        let host = Host::new();
+        let registry = host.start().await;
+        let app = name("app");
+        registry
+            .create(
+                app.clone(),
+                host.options(&[("secret.key", "{{ test:key }}")]),
+            )
+            .await
+            .unwrap();
+        let [first, second] = ["first", "second"].map(|id| MountId::new(id).unwrap());
+        registry.mount(&app, &first).await.unwrap();
+        registry.mount(&app, &second).await.unwrap();
+        let mountpoint = host.mountpoint("app");
 
-    drop(registry);
-    let registry = host.start().await;
+        drop(registry);
+        host.providers.unavailable.store(!resumes, Ordering::SeqCst);
+        let registry = host.start().await;
 
-    registry.unmount(&app, &first).await.unwrap();
-    assert!(host.mounter.holds(&mountpoint));
-    registry.unmount(&app, &second).await.unwrap();
-    assert!(!host.mounter.holds(&mountpoint));
+        registry.unmount(&app, &first).await.unwrap();
+        assert!(host.mounter.holds(&mountpoint), "resumes: {resumes}");
+        registry.unmount(&app, &second).await.unwrap();
+        assert!(!host.mounter.holds(&mountpoint), "resumes: {resumes}");
+    }
 }
 
 #[tokio::test]
@@ -349,4 +372,108 @@ async fn a_mount_nobody_uses_is_released_at_start_and_on_removal() {
 
     drop(registry);
     assert!(listed(&host.start().await).await.is_empty());
+}
+
+#[tokio::test]
+async fn volume_settings_reach_the_mount_and_the_injection() {
+    let host = Host::new();
+    host.fx.template("big", "seventeen bytes..");
+    let registry = host.start().await;
+    registry
+        .create(
+            name("app"),
+            host.options(&[
+                ("size", "2M"),
+                ("max-file-size", "16"),
+                ("inject-failure-policy", "error"),
+                ("secret.big", "@{root}/templates/big"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let result = registry.mount(&name("app"), &mount_id()).await;
+
+    // Under the default passthrough policy an oversized source is skipped
+    // and the mount succeeds, so the failure shows both settings arrived.
+    assert!(
+        matches!(
+            result,
+            Err(PluginError::Locket(LocketError::Secret(
+                SecretError::SourceTooLarge { limit: 16, .. }
+            )))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(host.mounter.capacity(), Some(MemSize::from_mb(2)));
+}
+
+#[tokio::test]
+async fn failed_provisioning_releases_only_the_mount_it_acquired() {
+    let host = Host::new();
+    host.fx.template("late", "{{ test:absent }}");
+    let registry = host.start().await;
+    let owner = format!("{}:{}", nix::unistd::getuid(), nix::unistd::getgid());
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[
+                ("user", &owner),
+                ("inject-failure-policy", "error"),
+                ("secret.late", "@{root}/templates/late"),
+            ]),
+        )
+        .await
+        .unwrap();
+    let mountpoint = host.mountpoint("app");
+    let failure = || async {
+        registry
+            .mount(&app, &mount_id())
+            .await
+            .expect_err("provisioning must fail")
+    };
+    let on = |switch: &AtomicBool| switch.store(true, Ordering::SeqCst);
+    let off = |switch: &AtomicBool| switch.store(false, Ordering::SeqCst);
+
+    // Each of these fails after the mount was acquired.
+    on(&host.mounter.fail_chown);
+    assert!(failure().await.to_string().contains("chown refused"));
+    assert!(!host.mounter.holds(&mountpoint));
+    off(&host.mounter.fail_chown);
+
+    on(&host.providers.unavailable);
+    assert!(failure().await.to_string().contains("provider unavailable"));
+    assert!(!host.mounter.holds(&mountpoint));
+    off(&host.providers.unavailable);
+
+    // With nothing else broken the initial injection fails, because the
+    // template references a secret the provider does not have.
+    let injection = failure().await;
+    assert!(
+        matches!(injection, PluginError::Locket(LocketError::Secret(_))),
+        "{injection:?}"
+    );
+    assert!(!host.mounter.holds(&mountpoint));
+
+    on(&host.mounter.fail_unmount);
+    let unreleased = failure().await;
+    assert!(
+        matches!(unreleased, PluginError::Rollback { .. }),
+        "a failed release must be reported: {unreleased}"
+    );
+    off(&host.mounter.fail_unmount);
+
+    // A mount that predates the attempt may be in use and must survive.
+    host.mounter.leave_mounted(&mountpoint);
+    on(&host.providers.unavailable);
+    failure().await;
+    assert!(host.mounter.holds(&mountpoint));
+    off(&host.providers.unavailable);
+    failure().await;
+    assert!(host.mounter.holds(&mountpoint));
+
+    host.fx.template("late", "arrived");
+    let served = registry.mount(&app, &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&served), tree([("late", "arrived")]));
 }

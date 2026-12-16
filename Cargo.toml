@@ -96,7 +96,7 @@ compose = ["dep:dotenvy"]
 infisical = ["dep:reqwest", "dep:serde_urlencoded", "dep:percent-encoding", "dep:regex", "dep:uuid"]
 bao = ["dep:reqwest", "dep:percent-encoding"]
 exec = ["dep:dotenvy", "nix/signal", "nix/term", "tokio/process"]
-volume = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower", "dep:tower-service", "nix/mount", "dep:chrono"]
+volume = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower", "dep:tower-service", "nix/mount", "dep:chrono", "tokio/net"]
 
 # Used to compile with mock types for testing
 testing = []

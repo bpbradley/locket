@@ -23,6 +23,12 @@ pub enum PluginError {
 
     #[error("internal error: {0}")]
     Internal(String),
+
+    #[error("{cause} (releasing the mount acquired for this attempt also failed: {cleanup})")]
+    Rollback {
+        cause: Box<PluginError>,
+        cleanup: Box<PluginError>,
+    },
 }
 
 #[derive(Serialize)]
