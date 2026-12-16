@@ -11,6 +11,7 @@ use thiserror::Error;
 
 pub mod config;
 mod file;
+mod footprint;
 mod manager;
 mod registry;
 #[cfg(test)]
@@ -64,6 +65,12 @@ pub enum SecretError {
 
     #[error("source {src:?} is inside destination {dst:?}")]
     Destructive { src: PathBuf, dst: PathBuf },
+
+    #[error("destination {output:?} would overwrite {input:?}, which is read as an input")]
+    Overwrite { input: PathBuf, output: PathBuf },
+
+    #[error(transparent)]
+    Lookup(#[from] crate::path::LookupError),
 
     #[error("parse error: {0}")]
     Parse(String),

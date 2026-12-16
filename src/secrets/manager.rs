@@ -8,6 +8,7 @@ use crate::events::{EventHandler, FsEvent, HandlerError};
 use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::SecretsProvider;
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
+use crate::secrets::footprint::Footprint;
 use crate::secrets::registry::{PathMapping, SecretFileRegistry};
 use crate::secrets::{MemSize, SecretError, file::SecretFile};
 use crate::template::Template;
@@ -22,8 +23,6 @@ use tracing::{debug, info, warn};
 /// Bindings lower into three classes: inline sources become literal files,
 /// disk file sources become pinned files,
 /// and disk directory sources become registry mappings.
-///
-/// Construction validates the result, so an invalid lowering cannot exist.
 struct LoweredBindings {
     literals: Vec<SecretFile>,
     pinned: Vec<SecretFile>,
@@ -36,10 +35,9 @@ impl LoweredBindings {
         out: &AbsolutePath,
         max_file_size: MemSize,
     ) -> Result<Self, SecretError> {
-        let plan = Self::lower(secrets, out, max_file_size)?;
-        plan.validate_distinct_sources()?;
-        plan.validate_structure(out)?;
-        Ok(plan)
+        let lowered = Self::lower(secrets, out, max_file_size)?;
+        lowered.validate_distinct_sources()?;
+        Ok(lowered)
     }
 
     fn lower(
@@ -116,38 +114,6 @@ impl LoweredBindings {
         }
         Ok(())
     }
-
-    /// Rejects feedback loops (an output directory inside a watched source)
-    /// and self-destruct scenarios (a source inside an output directory).
-    fn validate_structure(&self, out: &AbsolutePath) -> Result<(), SecretError> {
-        let mut destinations: Vec<&AbsolutePath> = Vec::new();
-        for m in &self.mappings {
-            destinations.push(m.dst());
-        }
-        for f in self.pinned.iter().chain(self.literals.iter()) {
-            destinations.push(f.dest());
-        }
-        destinations.push(out);
-
-        for m in &self.mappings {
-            let src = m.src();
-            for dst in &destinations {
-                if dst.starts_with(src) {
-                    return Err(SecretError::Loop {
-                        src: src.to_path_buf(),
-                        dst: dst.to_path_buf(),
-                    });
-                }
-                if src.starts_with(dst) {
-                    return Err(SecretError::Destructive {
-                        src: src.to_path_buf(),
-                        dst: dst.to_path_buf(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn derive_filename(path: &CanonicalPath) -> Result<&str, SecretError> {
@@ -160,68 +126,63 @@ fn derive_filename(path: &CanonicalPath) -> Result<&str, SecretError> {
 }
 
 /// Building a plan reads the configured sources but needs no provider and
-/// writes nothing, so a configuration can be checked before any resource
-/// is acquired on its behalf.
-pub struct InjectionPlan {
+/// writes nothing.
+pub(crate) struct InjectionPlan {
     config: SecretManagerConfig,
     registry: SecretFileRegistry,
     literals: Vec<SecretFile>,
+    footprint: Footprint,
 }
 
 impl InjectionPlan {
-    pub fn new(config: SecretManagerConfig) -> Result<Self, SecretError> {
+    pub(crate) fn new(config: SecretManagerConfig) -> Result<Self, SecretError> {
         let lowered = LoweredBindings::new(&config.secrets, &config.out, config.max_file_size)?;
+
+        let mut footprint = Footprint::default();
+        // Only template directories conflict with the unused output root,
+        // so without any there is no reason to look it up.
+        if !lowered.mappings.is_empty() {
+            footprint.reserve(&config.out)?;
+        }
+        for mapping in &lowered.mappings {
+            footprint.read_tree(mapping.src())?;
+            footprint.write_tree(mapping.dst())?;
+        }
+        for source in lowered.pinned.iter().filter_map(|f| f.source().path()) {
+            footprint.read_file(source)?;
+        }
+
         let registry =
             SecretFileRegistry::new(lowered.mappings, lowered.pinned, config.max_file_size);
+        for file in registry.iter().chain(&lowered.literals) {
+            footprint.write_file(file.dest(), format!("File({})", file.source().label()))?;
+        }
 
-        let plan = Self {
+        Ok(Self {
             config,
             registry,
             literals: lowered.literals,
-        };
-        plan.collisions()?;
-        Ok(plan)
+            footprint,
+        })
     }
 
-    fn iter_secrets(&self) -> impl Iterator<Item = &SecretFile> {
-        self.registry.iter().chain(self.literals.iter())
+    /// Rejects the plan if it writes over `inputs`, files the same
+    /// invocation reads for another purpose.
+    pub(crate) fn protect<'a>(
+        mut self,
+        inputs: impl IntoIterator<Item = &'a CanonicalPath>,
+    ) -> Result<Self, SecretError> {
+        for input in inputs {
+            self.footprint.read_file(input)?;
+        }
+        Ok(self)
     }
 
-    fn collisions(&self) -> Result<(), SecretError> {
-        // Collect all secret destinations and label their sources
-        let mut entries: Vec<(&AbsolutePath, String)> = Vec::new();
-
-        for file in self.iter_secrets() {
-            entries.push((file.dest(), format!("File({})", file.source().label())));
-        }
-
-        // Sort Lexicographically
-        entries.sort_by_key(|(path, _)| *path);
-
-        // Linear scan
-        for i in 0..entries.len().saturating_sub(1) {
-            let (curr_path, curr_src) = &entries[i];
-            let (next_path, next_src) = &entries[i + 1];
-
-            // Collision
-            if curr_path == next_path {
-                return Err(SecretError::Collision {
-                    first: curr_src.clone(),
-                    second: next_src.clone(),
-                    dst: curr_path.to_path_buf(),
-                });
-            }
-
-            // Nesting conflict
-            if next_path.starts_with(curr_path) {
-                return Err(SecretError::StructureConflict {
-                    blocker: curr_src.clone(),
-                    blocked: next_src.clone(),
-                });
-            }
-        }
-
-        Ok(())
+    /// Rejects the plan if `file`, which the same invocation writes for
+    /// `purpose`, would land on one of the plan's inputs or outputs.
+    pub(crate) fn claim(mut self, file: &AbsolutePath, purpose: &str) -> Result<Self, SecretError> {
+        self.footprint.write_file(file, purpose)?;
+        Ok(self)
     }
 }
 
@@ -655,15 +616,18 @@ mod tests {
         let dir = tmp.path().join("templates");
         std::fs::create_dir(&dir).unwrap();
 
-        let out = AbsolutePath::new("/out");
         let inside = format!("{}/generated={{{{ bao://x }}}}", dir.display());
-        let secrets: Vec<FileSecret> = [format!("mapped/=@{}/", dir.display()), inside]
-            .iter()
-            .map(|s| s.parse().unwrap())
-            .collect();
+        let config = SecretManagerConfig {
+            secrets: [format!("mapped/=@{}/", dir.display()), inside]
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+            out: AbsolutePath::new("/out"),
+            ..SecretManagerConfig::default()
+        };
 
         assert!(matches!(
-            LoweredBindings::new(&secrets, &out, MemSize::default()),
+            InjectionPlan::new(config),
             Err(SecretError::Loop { .. })
         ));
     }

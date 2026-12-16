@@ -59,6 +59,9 @@ impl StatusFile {
     pub fn new(path: AbsolutePath) -> Self {
         Self(path)
     }
+    pub(crate) fn path(&self) -> &AbsolutePath {
+        &self.0
+    }
     pub fn is_ready(&self) -> bool {
         self.0.exists()
     }

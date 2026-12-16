@@ -35,6 +35,7 @@ Rules:
 3. An inline template cannot target a directory (there is no filename to use) and cannot omit its destination.
 4. Each file or directory on disk can only be bound once. Binding the same source path twice fails at startup. To write one secret to multiple files, use separate inline bindings.
 5. When bindings overlap, a binding for a specific file beats a directory binding, and a more specific directory source beats a parent directory.
+6. A destination can never overwrite an input. Startup fails if a destination is one of the source files, lies inside a source directory, or is a directory that contains a source. Symbolic links are resolved first, so an alias does not hide an overlap. The same applies to env files read by `exec` and to the status file written by `inject`.
 
 ## Environment destinations (`exec`, `compose`)
 

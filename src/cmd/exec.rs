@@ -1,11 +1,12 @@
 use crate::cmd::config::exec::ExecConfig;
 use crate::{
+    binding::EnvSecret,
     env::EnvManager,
     error::LocketError,
     events::{EventHandler, FsEvent, HandlerError},
-    path::AbsolutePath,
+    path::{AbsolutePath, CanonicalPath},
     process::ProcessManager,
-    secrets::SecretFileManager,
+    secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
 };
 use futures::future::BoxFuture;
@@ -20,20 +21,35 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
     );
     debug!("effective config: {:#?}", config);
 
-    // Initialize Provider
-    let provider = config.provider.build().await?;
+    run(config).await
+}
 
-    // Initialize managers / secrets
+/// Nothing on disk has changed when this fails.
+async fn preflight(
+    manager: SecretManagerConfig,
+    env: &[EnvSecret],
+) -> Result<InjectionPlan, SecretError> {
+    let env_inputs: Vec<CanonicalPath> = env.iter().filter_map(EnvSecret::path).cloned().collect();
+
+    tokio::task::spawn_blocking(move || InjectionPlan::new(manager)?.protect(&env_inputs)).await?
+}
+
+pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     let mut env_secrets = config.env_overrides;
     env_secrets.extend(config.env_files);
-    let env_manager =
-        EnvManager::new(env_secrets, provider.clone()).with_limit(config.manager.max_file_size);
+
+    let max_file_size = config.manager.max_file_size;
+    let plan = preflight(config.manager, &env_secrets).await?;
+
+    let provider = config.provider.build().await?;
+
+    let env_manager = EnvManager::new(env_secrets, provider.clone()).with_limit(max_file_size);
 
     let interactive = config.interactive.unwrap_or(!config.watch);
     let command = config.cmd;
     let mut process = ProcessManager::new(env_manager, command, interactive, config.timeout);
 
-    let files = SecretFileManager::new(config.manager, provider)?;
+    let files = SecretFileManager::from_plan(plan, provider);
 
     // Initial Start
     info!("resolving environment and starting process...");

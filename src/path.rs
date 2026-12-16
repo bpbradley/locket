@@ -53,6 +53,44 @@ impl AbsolutePath {
     pub fn canonicalize(&self) -> Result<CanonicalPath, SecretError> {
         CanonicalPath::try_new(&self.0)
     }
+    /// Unlike [`Self::canonicalize`], the path does not have to exist.
+    pub fn physical(&self) -> Result<PhysicalPath, LookupError> {
+        let mut existing = self.0.as_path();
+        loop {
+            match existing.canonicalize() {
+                Ok(mut resolved) => {
+                    let missing = self
+                        .0
+                        .strip_prefix(existing)
+                        .expect("only ancestors of the path are tried");
+                    if !missing.as_os_str().is_empty() {
+                        resolved.push(missing);
+                    }
+                    return Ok(PhysicalPath(resolved));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // A missing path and a link to a missing target fail
+                    // the same way. Only the link exists in its own right.
+                    if existing.symlink_metadata().is_ok() {
+                        return Err(LookupError::DanglingLink(existing.to_path_buf()));
+                    }
+                    let Some(parent) = existing.parent() else {
+                        return Err(LookupError::Io {
+                            path: existing.to_path_buf(),
+                            source: e,
+                        });
+                    };
+                    existing = parent;
+                }
+                Err(source) => {
+                    return Err(LookupError::Io {
+                        path: existing.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -103,6 +141,59 @@ impl CanonicalPath {
 impl From<CanonicalPath> for AbsolutePath {
     fn from(canon: CanonicalPath) -> Self {
         Self(canon.0)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LookupError {
+    #[error("{0:?} is a symbolic link to a target that does not exist")]
+    DanglingLink(PathBuf),
+
+    #[error("cannot resolve {path:?}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Where an absolute path leads on disk: the existing part canonical, the
+/// rest as written. Two spellings share a physical path exactly when they
+/// name the same file, so this is the identity for collision checks.
+///
+/// It describes the disk at lookup time. Later operations must still be
+/// confined.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PhysicalPath(PathBuf);
+
+impl PhysicalPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn into_inner(self) -> PathBuf {
+        self.0
+    }
+    /// Whether `other` is this path or lies beneath it.
+    pub fn contains(&self, other: &PhysicalPath) -> bool {
+        other.0.starts_with(&self.0)
+    }
+}
+
+impl From<CanonicalPath> for PhysicalPath {
+    fn from(canon: CanonicalPath) -> Self {
+        Self(canon.0)
+    }
+}
+
+impl std::borrow::Borrow<Path> for PhysicalPath {
+    fn borrow(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PhysicalPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
@@ -399,6 +490,32 @@ impl std::borrow::Borrow<Path> for CanonicalPath {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn physical_path_resolves_what_exists_and_keeps_the_rest() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+
+        let physical = |rel: &str| AbsolutePath::new(root.join(rel)).physical();
+
+        assert_eq!(physical("real").unwrap().as_path(), root.join("real"));
+        assert_eq!(
+            physical("alias/new/leaf").unwrap().as_path(),
+            root.join("real/new/leaf")
+        );
+        assert!(matches!(
+            physical("dangling/leaf"),
+            Err(LookupError::DanglingLink(link)) if link == root.join("dangling")
+        ));
+        assert!(matches!(
+            physical("file/leaf"),
+            Err(LookupError::Io { path, .. }) if path == root.join("file/leaf")
+        ));
+    }
 
     #[test]
     fn test_basic_clean() {

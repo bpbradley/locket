@@ -31,16 +31,28 @@ fn isolated(vars: &[(&str, &str)]) -> EnvGuard {
 
 const PROVIDER: &[&str] = &["--provider", "op", "--op-token", "unused"];
 
+fn parse(subcommand: &str, args: &[&str]) -> Result<Command, LocketError> {
+    let argv = ["locket", subcommand]
+        .into_iter()
+        .chain(PROVIDER.iter().copied())
+        .chain(args.iter().copied());
+    Ok(Cli::try_parse_from(argv).map_err(|e| e.to_string())?.cmd)
+}
+
 fn inject(args: &[&str], env: &[(&str, &str)]) -> Result<InjectConfig, LocketError> {
     let _env = isolated(env);
-    let argv = ["locket", "inject"]
-        .iter()
-        .chain(PROVIDER)
-        .chain(args)
-        .copied();
-    match Cli::try_parse_from(argv).map_err(|e| e.to_string())?.cmd {
+    match parse("inject", args)? {
         Command::Inject(args) => args.load(),
         other => panic!("expected the inject subcommand, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "exec")]
+fn exec(args: &[&str]) -> Result<super::ExecConfig, LocketError> {
+    let _env = isolated(&[]);
+    match parse("exec", args)? {
+        Command::Exec(args) => args.load(),
+        other => panic!("expected the exec subcommand, got {other:?}"),
     }
 }
 
@@ -156,7 +168,7 @@ fn image_default_conflicts_with_an_explicit_root_binding() {
 #[test]
 fn volume_defaults_reject_destinations_outside_the_volume() {
     let volume = |args: &[&str], env: &[(&str, &str)]| {
-        let _env = EnvGuard::new(env, &["LOCKET_CONFIG", "LOCKET_VOLUME_DEFAULT_SECRETS"]);
+        let _env = isolated(env);
         Cli::try_parse_from(["locket", "volume"].iter().chain(args).copied())
             .map(|cli| matches!(cli.cmd, Command::Volume(_)))
             .map_err(|e| e.to_string())
@@ -172,5 +184,85 @@ fn volume_defaults_reject_destinations_outside_the_volume() {
 
         let env = volume(&[], &[("LOCKET_VOLUME_DEFAULT_SECRETS", &binding)]).unwrap_err();
         assert!(env.contains("invalid destination"), "{env}");
+    }
+}
+
+#[tokio::test]
+async fn status_file_cannot_land_on_an_input_or_an_output() {
+    let fx = Fixture::new();
+    let key = fx.template("key", "original");
+    let previous = fx.write("out/result", "from an earlier run");
+    let out = fx.expand("{root}/out");
+
+    let on_input = inject(
+        &[
+            "--out",
+            &out,
+            "--status-file",
+            &key.to_string_lossy(),
+            "--secret",
+            &fx.expand("result=@{root}/templates/key"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(
+        super::inject::run(on_input).await,
+        Err(LocketError::Secret(SecretError::Overwrite { .. }))
+    ));
+
+    let on_output = inject(
+        &[
+            "--out",
+            &out,
+            "--status-file",
+            &previous.to_string_lossy(),
+            "--secret",
+            "result=text",
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(
+        super::inject::run(on_output).await,
+        Err(LocketError::Secret(SecretError::Collision { .. }))
+    ));
+
+    assert_eq!(std::fs::read_to_string(key).unwrap(), "original");
+    assert_eq!(
+        std::fs::read_to_string(previous).unwrap(),
+        "from an earlier run"
+    );
+}
+
+#[cfg(feature = "exec")]
+#[tokio::test]
+async fn exec_never_overwrites_an_env_input_or_starts_the_child() {
+    let fx = Fixture::new();
+    let env_file = fx.write("app.env", "KEY=value");
+    let started = fx.root().join("started");
+    let overwrite = fx.expand("{root}/app.env=replacement");
+
+    for env_input in [
+        ["--env-file".to_string(), fx.expand("{root}/app.env")],
+        ["--env".to_string(), fx.expand("NAME=@{root}/app.env")],
+    ] {
+        let config = exec(&[
+            &env_input[0],
+            &env_input[1],
+            "--secret",
+            &overwrite,
+            "--",
+            "touch",
+            &started.to_string_lossy(),
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            super::exec::run(config).await,
+            Err(LocketError::Secret(SecretError::Overwrite { .. }))
+        ));
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "KEY=value");
+        assert!(!started.exists());
     }
 }
