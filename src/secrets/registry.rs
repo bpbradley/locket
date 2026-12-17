@@ -3,7 +3,7 @@
 //! This module defines the `SecretFileRegistry`, which maintains
 //! a mapping of secret source files to their intended output destinations
 //! based on configured path mappings and `SecretFile` definitions.
-use crate::path::{AbsolutePath, CanonicalPath};
+use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath};
 use crate::secrets::file::{FileSource, SecretFile};
 use crate::secrets::{MemSize, SecretError};
 use std::collections::{BTreeMap, HashMap};
@@ -20,27 +20,36 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone)]
 pub struct PathMapping {
     src: CanonicalPath,
-    dst: AbsolutePath,
+    dst: ConfinedPath,
 }
 
 impl PathMapping {
-    pub fn new(src: CanonicalPath, dst: AbsolutePath) -> Self {
+    pub fn new(src: CanonicalPath, dst: ConfinedPath) -> Self {
         Self { src, dst }
     }
     pub fn src(&self) -> &CanonicalPath {
         &self.src
     }
     pub fn dst(&self) -> &AbsolutePath {
-        &self.dst
+        self.dst.path()
     }
 }
 
 #[derive(Debug, Clone)]
 enum RegistryKind {
-    /// File belongs to a directory mapping (can be rebased)
+    /// File belongs to a directory mapping
     Mapped { mapping_idx: usize },
-    /// File was explicitly pinned via configuration (cannot be rebased)
+    /// File was explicitly pinned via configuration
     Pinned,
+}
+
+/// A file that is no longer tracked.
+#[derive(Debug)]
+pub struct Removed {
+    pub file: SecretFile,
+    /// The directory that outlives the file's output: the destination of
+    /// the binding that produced it.
+    pub keep: AbsolutePath,
 }
 
 #[derive(Debug, Clone)]
@@ -51,9 +60,8 @@ struct RegistryEntry {
 
 /// Registry of secret files, tracking their source paths and intended destinations.
 ///
-/// It supports operations to upsert files based on mappings,
-/// remove files or directories, resolve output paths,
-/// and optimistically rebase directories on move events.
+/// It supports operations to upsert files based on mappings and to remove
+/// files or directories.
 ///
 /// The registry ensures that pinned files are respected
 /// and that mapping precedence is correctly handled to avoid collisions.
@@ -131,12 +139,6 @@ impl SecretFileRegistry {
             .max_by_key(|(_, m)| m.src().as_os_str().len())
     }
 
-    pub fn resolve(&self, src: AbsolutePath) -> Option<AbsolutePath> {
-        let (_, mapping) = self.find_mapping(&src)?;
-        let rel = src.strip_prefix(mapping.src()).ok()?;
-        Some(mapping.dst().join(rel))
-    }
-
     pub fn upsert(&mut self, src: AbsolutePath) -> Result<Option<SecretFile>, SecretError> {
         // Check Pinned Config first
         // If the file matches a pinned configuration, enforce that config.
@@ -159,7 +161,10 @@ impl SecretFileRegistry {
             let rel = src
                 .strip_prefix(mapping.src())
                 .map_err(|_| SecretError::Parse("path strip failed".into()))?;
-            let dest = mapping.dst().join(rel);
+            let dest = mapping
+                .dst
+                .join(rel)
+                .ok_or_else(|| SecretError::Parse("path strip failed".into()))?;
 
             let src_canon = match src.canonicalize() {
                 Ok(p) => p,
@@ -184,8 +189,8 @@ impl SecretFileRegistry {
         Ok(None)
     }
 
-    /// Remove struct entry for this src and return the SecretFile if there was one.
-    pub fn remove(&mut self, src: &AbsolutePath) -> Vec<SecretFile> {
+    /// Stops tracking `src` and everything beneath it.
+    pub fn remove(&mut self, src: &AbsolutePath) -> Vec<Removed> {
         let removed_keys: Vec<AbsolutePath> = self
             .files
             .range::<AbsolutePath, _>((Bound::Included(src), Bound::Unbounded))
@@ -197,102 +202,23 @@ impl SecretFileRegistry {
         for key in removed_keys {
             if let Some(entry) = self.files.remove(&key) {
                 debug!("Removed secret file: {:?}", key);
-                results.push(entry.file);
+                let keep = match entry.kind {
+                    RegistryKind::Mapped { mapping_idx } => {
+                        self.mappings[mapping_idx].dst().clone()
+                    }
+                    RegistryKind::Pinned => entry
+                        .file
+                        .dest()
+                        .parent()
+                        .unwrap_or_else(|| entry.file.dest().clone()),
+                };
+                results.push(Removed {
+                    file: entry.file,
+                    keep,
+                });
             }
         }
         results
-    }
-
-    /// Optimistically attempts to reflect a directory move by renaming the output directory.
-    /// Returns Some((old_output, new_output)) if the move is safe and valid.
-    /// Returns None if the move involves pinned files, crosses mappings, or implies state drift.
-    pub fn try_rebase(
-        &mut self,
-        from: &AbsolutePath,
-        to: &AbsolutePath,
-    ) -> Option<(AbsolutePath, AbsolutePath)> {
-        // Identify all affected files in the registry
-        let keys: Vec<AbsolutePath> = self
-            .files
-            .range::<AbsolutePath, _>((Bound::Included(from), Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(from))
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        if keys.is_empty() {
-            return None;
-        }
-
-        // Establish an anchor
-        // All moved files must belong to the same mapping for a directory rename to work.
-        let first_entry = self.files.get(&keys[0])?;
-        let reference_idx = match first_entry.kind {
-            RegistryKind::Mapped { mapping_idx } => mapping_idx,
-            RegistryKind::Pinned => return None, // Pinned files cannot be rebased via directory moves
-        };
-
-        let mapping = &self.mappings[reference_idx];
-
-        // Calculate roots to pivot
-        // Determine the relative movement within the mapping to project the output paths.
-        let rel_from = from.strip_prefix(mapping.src()).ok()?;
-        // Use CanonicalPath to verify existence of the old root anchor on disk
-        let old_root_dst: CanonicalPath = mapping.dst().join(rel_from).canonicalize().ok()?;
-
-        let rel_to = to.strip_prefix(mapping.src()).ok()?;
-        // Use AbsolutePath to normalize the new root anchor (it may not exist yet)
-        let new_root_dst: AbsolutePath = mapping.dst().join(rel_to);
-
-        // Verification pass
-        // Ensure every file is eligible and consistent before mutating state.
-        let mut updates = Vec::with_capacity(keys.len());
-
-        for k in &keys {
-            let entry = self.files.get(k)?;
-
-            // Mixed mappings prevent atomic rebase
-            match entry.kind {
-                RegistryKind::Mapped { mapping_idx } if mapping_idx == reference_idx => {}
-                _ => return None,
-            }
-
-            let rel = k.strip_prefix(from).ok()?;
-
-            // Check for drift
-            // i.e. the file's current destination doesn't match calculation
-            if entry.file.dest() != &old_root_dst.join(rel) {
-                return None;
-            }
-
-            // Calculate new state
-            let new_k = to.join(rel);
-            let new_d = new_root_dst.join(rel);
-
-            updates.push((k.clone(), new_k, new_d));
-        }
-
-        // Commit updates
-        // Update the registry state to reflect the move.
-        for (old_k, new_k, new_d) in updates {
-            if let Some(mut entry) = self.files.remove(&old_k) {
-                // Re-create SecretFile to ensure internal consistency (validating new paths)
-                let src_canon = match new_k.canonicalize() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(
-                            "Failed to rebase file {:?} -> {:?}: source missing/invalid: {}",
-                            old_k, new_k, e
-                        );
-                        continue;
-                    }
-                };
-
-                entry.file = SecretFile::from_file(src_canon, new_d, self.max_file_size);
-                self.files.insert(new_k, entry);
-            }
-        }
-
-        Some((old_root_dst.into(), new_root_dst))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &SecretFile> {
@@ -314,7 +240,7 @@ mod tests {
     fn make_mapping(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> PathMapping {
         PathMapping::new(
             CanonicalPath::try_new(src).expect("test source must exist"),
-            AbsolutePath::new(dst),
+            ConfinedPath::root_dir(AbsolutePath::new(dst)),
         )
     }
 
@@ -412,7 +338,7 @@ mod tests {
 
         // Check that the removed file is indeed f_a
         // We check the source because SecretFile stores canonical paths
-        if let FileSource::Disk(p) = removed[0].source() {
+        if let FileSource::Disk(p) = removed[0].file.source() {
             assert_eq!(p, &f_a.canonicalize().unwrap());
         }
 
@@ -486,139 +412,5 @@ mod tests {
 
         let res = fs.upsert(backup_file).unwrap();
         assert!(res.is_none());
-    }
-
-    #[test]
-    fn test_resolve_logic() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let src = root.join("t");
-        fs::create_dir_all(&src).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src, "/s"));
-
-        let input = AbsolutePath::new(src.join("subdir/file"));
-        // We don't need to create the file to test resolve() because resolve()
-        // purely calculates the destination path string.
-        let dst = fs.resolve(input).unwrap();
-
-        assert_eq!(dst, PathBuf::from("/s/subdir/file"));
-    }
-
-    #[test]
-    fn test_rebase_dir_intra_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let data = root.join("data");
-        let output = root.join("output");
-
-        let old_sub = AbsolutePath::new(data.join("old_sub"));
-        let new_sub = AbsolutePath::new(data.join("new_sub"));
-
-        fs::create_dir_all(&old_sub).unwrap();
-        fs::create_dir_all(&new_sub).unwrap();
-        fs::create_dir_all(output.join("old_sub")).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&data, &output));
-
-        let p_old = AbsolutePath::new(old_sub.join("file.txt"));
-        fs::write(&p_old, "content").unwrap();
-        fs.upsert(p_old.clone()).unwrap();
-
-        // try_rebase enforces existence on the NEW path.
-        // So the file must exist at the new location for rebase to track it.
-        let p_new = AbsolutePath::new(new_sub.join("file.txt"));
-        fs::write(&p_new, "content").unwrap();
-
-        // Action: Move "old_sub" -> "new_sub"
-        let res = fs.try_rebase(&old_sub, &new_sub);
-
-        assert!(res.is_some());
-        let (old_dst, new_dst) = res.unwrap();
-
-        assert_eq!(old_dst, output.join("old_sub"));
-        assert_eq!(new_dst, output.join("new_sub"));
-
-        // Verify internal state
-        assert!(!fs.files.contains_key(&p_old));
-
-        let new_entry = fs.files.get(&p_new).expect("new file should be tracked");
-        assert_eq!(
-            new_entry.file.dest().to_path_buf(),
-            output.join("new_sub/file.txt")
-        );
-    }
-
-    #[test]
-    fn test_rebase_dir_inter_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let src_a = root.join("src_a");
-        let src_b = root.join("src_b");
-        let out_a = root.join("out_a");
-        let out_b = root.join("out_b");
-
-        let folder_a = AbsolutePath::new(src_a.join("folder"));
-        let folder_b = AbsolutePath::new(src_b.join("moved_folder"));
-
-        fs::create_dir_all(&folder_a).unwrap();
-        fs::create_dir_all(&folder_b).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src_a, &out_a));
-        fs.mappings.push(make_mapping(&src_b, &out_b));
-
-        let f_old = AbsolutePath::new(folder_a.join("config.yaml"));
-        fs::write(&f_old, "").unwrap();
-        fs.upsert(f_old.clone()).unwrap();
-
-        // Simulate move
-        let f_new = AbsolutePath::new(folder_b.join("config.yaml"));
-        fs::write(&f_new, "").unwrap();
-
-        let res = fs.try_rebase(&folder_a, &folder_b);
-        assert!(res.is_none());
-        assert!(fs.files.contains_key(&f_old));
-        assert!(!fs.files.contains_key(&f_new));
-    }
-
-    #[test]
-    fn test_rebase_dir_nested_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let tpl = AbsolutePath::new(root.join("templates"));
-        let tpl_secure = AbsolutePath::new(tpl.join("secure"));
-        let tpl_new = AbsolutePath::new(root.join("templates_new"));
-
-        fs::create_dir_all(&tpl_secure).unwrap();
-        fs::create_dir_all(&tpl_new).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&tpl, "/secrets"));
-        fs.mappings.push(make_mapping(&tpl_secure, "/vault"));
-
-        let f1 = AbsolutePath::new(tpl.join("common.yaml"));
-        let f2 = AbsolutePath::new(tpl_secure.join("db_pass"));
-
-        fs::write(&f1, "").unwrap();
-        fs::write(&f2, "").unwrap();
-
-        fs.upsert(f1.clone()).unwrap();
-        fs.upsert(f2.clone()).unwrap();
-
-        // Move "/templates" -> "/templates_new"
-        // Should fail because f2 maps to /vault, which cannot be linearly rebased
-        // to a new location relative to /secrets just by changing the parent dir.
-        let res = fs.try_rebase(&tpl, &tpl_new);
-
-        assert!(res.is_none());
-
-        // State remains untouched
-        assert!(fs.files.contains_key(&f1));
-        assert!(fs.files.contains_key(&f2));
     }
 }

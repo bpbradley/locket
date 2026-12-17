@@ -5,19 +5,20 @@
 
 use crate::binding::{Binding, DestKind, FileSecret, Source};
 use crate::events::{EventHandler, FsEvent, HandlerError};
-use crate::path::{AbsolutePath, CanonicalPath};
+use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath};
 use crate::provider::{ProviderError, SecretsProvider};
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
 use crate::secrets::file::{FileSource, SecretFile};
 use crate::secrets::footprint::Footprint;
-use crate::secrets::registry::{PathMapping, SecretFileRegistry};
+use crate::secrets::registry::{PathMapping, Removed, SecretFileRegistry};
 use crate::secrets::{MemSize, SecretError};
 use crate::source::{self, ResolvedFile, ResolvedSource};
 use crate::template::Template;
+use crate::write;
 use async_trait::async_trait;
 use secrecy::ExposeSecret;
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -61,41 +62,41 @@ impl LoweredBindings {
                     src: Source::Inline(template),
                 } => lowered
                     .literals
-                    .push(SecretFile::literal(template.clone(), dst.resolve(out))),
+                    .push(SecretFile::literal(template.clone(), dst.as_file(out))),
                 Binding::Bound {
                     dst,
                     src: Source::Disk(path),
-                } => {
-                    let root = dst.resolve(out);
+                } => match ResolvedSource::find(path)? {
+                    ResolvedSource::Directory(dir) => lowered
+                        .mappings
+                        .push(PathMapping::new(dir.into_path(), dst.as_dir(out))),
+                    ResolvedSource::File(file) => {
+                        let dest = match dst.kind() {
+                            DestKind::File => dst.as_file(out),
+                            DestKind::Dir => named_in(&dst.as_dir(out), &file)?,
+                        };
+                        lowered.pin(file, dest, max_file_size);
+                    }
+                },
+                Binding::Anonymous(path) => {
+                    let root = ConfinedPath::root_dir(out.clone());
                     match ResolvedSource::find(path)? {
                         ResolvedSource::Directory(dir) => lowered
                             .mappings
                             .push(PathMapping::new(dir.into_path(), root)),
                         ResolvedSource::File(file) => {
-                            let dest = match dst.kind() {
-                                DestKind::File => root,
-                                DestKind::Dir => root.join(file.name()?),
-                            };
+                            let dest = named_in(&root, &file)?;
                             lowered.pin(file, dest, max_file_size);
                         }
                     }
                 }
-                Binding::Anonymous(path) => match ResolvedSource::find(path)? {
-                    ResolvedSource::Directory(dir) => lowered
-                        .mappings
-                        .push(PathMapping::new(dir.into_path(), out.clone())),
-                    ResolvedSource::File(file) => {
-                        let dest = out.join(file.name()?);
-                        lowered.pin(file, dest, max_file_size);
-                    }
-                },
             }
         }
 
         Ok(lowered)
     }
 
-    fn pin(&mut self, file: ResolvedFile, dest: AbsolutePath, max_file_size: MemSize) {
+    fn pin(&mut self, file: ResolvedFile, dest: ConfinedPath, max_file_size: MemSize) {
         self.pinned
             .push(SecretFile::from_file(file.into_path(), dest, max_file_size));
     }
@@ -127,6 +128,15 @@ impl LoweredBindings {
         }
         Ok(())
     }
+}
+
+/// The destination of `file` inside the directory `dir`, under the name it
+/// was configured with.
+fn named_in(dir: &ConfinedPath, file: &ResolvedFile) -> Result<ConfinedPath, SecretError> {
+    let name = file.name()?;
+    dir.join(Path::new(name)).ok_or_else(|| {
+        SecretError::Parse(format!("Could not derive a valid filename from {name:?}"))
+    })
 }
 
 /// Building a plan reads the configured sources but needs no provider and
@@ -302,7 +312,7 @@ impl SecretFileManager {
 
     pub async fn materialize(&self, file: &SecretFile, content: String) -> Result<(), SecretError> {
         let writer = self.config.writer.clone();
-        let dest = file.dest().clone();
+        let dest = file.output().clone();
         let bytes = content.into_bytes();
 
         tokio::task::spawn_blocking(move || writer.atomic_write(&dest, &bytes)).await??;
@@ -352,7 +362,8 @@ impl SecretFileManager {
         Ok(())
     }
 
-    fn handle_remove(&mut self, src: AbsolutePath) -> Result<(), SecretError> {
+    /// Stops tracking `src` and removes what it published.
+    async fn handle_remove(&mut self, src: AbsolutePath) -> Result<(), SecretError> {
         let removed = self.registry.remove(&src);
         if removed.is_empty() {
             debug!(
@@ -362,102 +373,27 @@ impl SecretFileManager {
             return Ok(());
         }
 
-        for file in &removed {
-            let dst = file.dest();
-            if dst.exists() {
-                std::fs::remove_file(dst)?;
+        tokio::task::spawn_blocking(move || {
+            for Removed { file, keep } in removed {
+                write::remove(file.output(), &keep)?;
+                debug!("event: removed secret file: {:?}", file.dest());
             }
-            debug!("event: removed secret file: {:?}", file.dest());
-        }
-
-        // Clean up empty parent directories
-        if let Some(ceiling) = self.registry.resolve(src.clone()) {
-            self.cleanup_parents(removed, &ceiling);
-        }
-
-        Ok(())
+            Ok(())
+        })
+        .await?
     }
 
-    fn cleanup_parents(&self, removed_files: Vec<SecretFile>, ceiling: &AbsolutePath) {
-        let mut candidates = std::collections::HashSet::new();
-        for file in removed_files {
-            if let Some(parent) = file.dest().parent() {
-                candidates.insert(parent.to_path_buf());
-            }
-        }
-
-        for dir in candidates {
-            if let Ok(candidate) = CanonicalPath::try_new(dir)
-                && candidate.starts_with(ceiling)
-            {
-                self.bubble_delete(candidate.into(), ceiling);
-            }
-        }
-    }
-
-    fn bubble_delete(&self, start_dir: AbsolutePath, ceiling: &AbsolutePath) {
-        let mut current = start_dir;
-        loop {
-            if !current.starts_with(ceiling) {
-                break;
-            }
-            // Attempt removal; stop if not empty or other error
-            match std::fs::remove_dir(&current) {
-                Ok(_) => {
-                    if current == *ceiling {
-                        break;
-                    }
-                    match current.parent() {
-                        Some(p) => current = p,
-                        None => break,
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    }
-
+    /// A moved source is published again from its new place. Outputs are
+    /// never renamed. that would need the old and the new destination to be
+    /// confined together, and a fresh write already is.
     async fn handle_move(
         &mut self,
         old: AbsolutePath,
         new: CanonicalPath,
     ) -> Result<(), SecretError> {
-        if let Some((from_dst, to_dst)) = self.registry.try_rebase(&old, &new.clone().into()) {
-            debug!(?from_dst, ?to_dst, "attempting optimistic rename");
-
-            if let Some(p) = to_dst.parent() {
-                tokio::fs::create_dir_all(p).await?;
-            }
-
-            match tokio::fs::rename(&from_dst, &to_dst).await {
-                Ok(_) => {
-                    debug!(?old, ?new, "moved");
-                    // Cleanup old parent dirs
-                    if let Some(parent) = from_dst.parent()
-                        && let Some(ceiling) = self.registry.resolve(old.clone())
-                        && let Some(ceil_parent) = ceiling.parent()
-                    {
-                        self.bubble_delete(parent, &ceil_parent);
-                    }
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!(error=?e, "move failed; falling back to reinjection");
-                    // rollback registry state
-                    self.registry.remove(&new.clone().into());
-                    if from_dst.exists() {
-                        let _ = tokio::fs::remove_file(&from_dst).await;
-                    }
-                }
-            }
-        }
-
-        // Fallback
-        debug!(?old, ?new, "fallback move via remove + write");
-        self.handle_remove(old)?;
-        self.handle_write(new).await?;
-
-        Ok(())
+        debug!(?old, ?new, "source moved; removing and writing again");
+        self.handle_remove(old).await?;
+        self.handle_write(new).await
     }
 
     async fn handle_write(&mut self, src: CanonicalPath) -> Result<(), SecretError> {
@@ -500,6 +436,25 @@ impl SecretFileManager {
 /// It responds to file system events by updating or removing
 /// the corresponding secret files as needed. Its purpose is to
 /// reflect changes in template source files to the managed secret files.
+/// Where a changed path leads.
+///
+/// A link that shows up beneath a source is skipped, the same way a scan
+/// skips it. only a link that was configured is followed, and that is decided
+/// when the plan is built.
+fn followed(changed: &AbsolutePath) -> Option<CanonicalPath> {
+    let is_link = changed
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    if is_link {
+        debug!(?changed, "event for a symbolic link; ignoring");
+        return None;
+    }
+    changed
+        .canonicalize()
+        .inspect_err(|e| debug!(?changed, "event for a missing path; ignoring: {e}"))
+        .ok()
+}
+
 #[async_trait]
 impl EventHandler for SecretFileManager {
     fn paths(&self) -> Vec<AbsolutePath> {
@@ -509,28 +464,18 @@ impl EventHandler for SecretFileManager {
     async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
         for event in events {
             let result = match event {
-                FsEvent::Write(src) => match src.canonicalize() {
-                    Ok(canon) => self.handle_write(canon).await,
-                    Err(e) => {
-                        debug!(?src, "write/create event for missing file; ignoring: {}", e);
-                        Ok(())
-                    }
+                FsEvent::Write(src) => match followed(&src) {
+                    Some(canon) => self.handle_write(canon).await,
+                    None => Ok(()),
                 },
-                FsEvent::Remove(src) => self.handle_remove(src),
+                FsEvent::Remove(src) => self.handle_remove(src).await,
 
-                FsEvent::Move { from, to } => {
-                    match to.canonicalize() {
-                        Ok(new_canon) => self.handle_move(from, new_canon).await,
-                        Err(e) => {
-                            // Moved to path is missing. Treat as a delete of old file.
-                            debug!(
-                                ?to,
-                                "move destination missing; downgrading to remove: {}", e
-                            );
-                            self.handle_remove(from)
-                        }
-                    }
-                }
+                // A destination that is missing, or a link, leaves only the
+                // old place to deal with.
+                FsEvent::Move { from, to } => match followed(&to) {
+                    Some(new_canon) => self.handle_move(from, new_canon).await,
+                    None => self.handle_remove(from).await,
+                },
             };
 
             if let Err(e) = result {

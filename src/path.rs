@@ -186,6 +186,66 @@ impl From<CanonicalPath> for AbsolutePath {
     }
 }
 
+/// A path together with the directory it must stay inside.
+///
+/// The root is trusted as configured, links included. Nothing beneath it
+/// is trusted. whoever acts on the path walks down from the root and never through
+/// a symbolic link.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfinedPath {
+    root: AbsolutePath,
+    path: AbsolutePath,
+}
+
+impl ConfinedPath {
+    pub fn root_dir(root: AbsolutePath) -> Self {
+        Self {
+            path: root.clone(),
+            root,
+        }
+    }
+
+    pub fn beneath(root: AbsolutePath, relative: &RelPath) -> Self {
+        Self {
+            path: root.join(relative),
+            root,
+        }
+    }
+
+    /// An exact path, confined to the directory that holds it.
+    pub fn beside(path: AbsolutePath) -> Self {
+        Self {
+            root: path.parent().unwrap_or_else(|| path.clone()),
+            path,
+        }
+    }
+
+    /// `None` unless every component of `relative` is an ordinary name.
+    pub fn join(&self, relative: &Path) -> Option<Self> {
+        relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+            .then(|| Self {
+                root: self.root.clone(),
+                path: self.path.join(relative),
+            })
+    }
+
+    pub fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    pub fn path(&self) -> &AbsolutePath {
+        &self.path
+    }
+
+    pub fn relative(&self) -> &Path {
+        self.path
+            .strip_prefix(&self.root)
+            .expect("every constructor keeps the path at or beneath its root")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LookupError {
     #[error("{0:?} is a symbolic link to a target that does not exist")]

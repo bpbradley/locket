@@ -1,5 +1,5 @@
 use super::MemSize;
-use crate::path::{AbsolutePath, CanonicalPath};
+use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -44,12 +44,12 @@ impl fmt::Debug for FileSource {
 #[derive(Debug, Clone)]
 pub struct SecretFile {
     source: FileSource,
-    dest: AbsolutePath,
+    dest: ConfinedPath,
     max_size: MemSize,
 }
 
 impl SecretFile {
-    pub fn from_file(src: CanonicalPath, dest: AbsolutePath, max_size: MemSize) -> Self {
+    pub fn from_file(src: CanonicalPath, dest: ConfinedPath, max_size: MemSize) -> Self {
         Self {
             source: FileSource::Disk(src),
             dest,
@@ -58,7 +58,7 @@ impl SecretFile {
     }
 
     /// A secret backed by inline template text, materialized at `dest`.
-    pub fn literal(template: String, dest: AbsolutePath) -> Self {
+    pub fn literal(template: String, dest: ConfinedPath) -> Self {
         Self {
             source: FileSource::Inline(template),
             dest,
@@ -67,6 +67,11 @@ impl SecretFile {
     }
 
     pub fn dest(&self) -> &AbsolutePath {
+        self.dest.path()
+    }
+
+    /// The destination together with the root it is confined to.
+    pub fn output(&self) -> &ConfinedPath {
         &self.dest
     }
 

@@ -113,7 +113,6 @@ clap = { workspace = true, features = ["env", "string"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 notify.workspace = true
-tempfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -148,6 +147,7 @@ sha2 = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 assert_fs.workspace = true
 
 [lib]

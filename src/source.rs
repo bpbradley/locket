@@ -3,12 +3,13 @@
 
 use crate::path::{CanonicalPath, PathError, well_formed};
 use crate::secrets::{MemSize, SecretError};
-use nix::fcntl::OFlag;
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 /// The path of a source on disk, exactly as configured.
@@ -126,11 +127,33 @@ impl ResolvedDirectory {
     }
 }
 
+/// Opens `path` without following a link at any component. The path held
+/// none when it was resolved, so a link found now has taken the place of
+/// the file or of a directory above it.
+fn open(path: &CanonicalPath) -> nix::Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let search = OFlag::O_PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let search = OFlag::O_RDONLY;
+    let enter = search | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let read = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+
+    let mut names = path.components().filter_map(|component| match component {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    });
+    let file = names.next_back().ok_or(Errno::EISDIR)?;
+    let mut dir = nix::fcntl::open("/", enter, Mode::empty())?;
+    for name in names {
+        dir = openat(&dir, name, enter, Mode::empty())?;
+    }
+    openat(&dir, file, read, Mode::empty()).map(File::from)
+}
+
 /// Reads a regular file in one pass, refusing more than `limit` bytes.
 ///
-/// The file is opened once and every check is made on the open handle, so
-/// replacing the path meanwhile cannot change what was checked. The open
-/// never blocks, even when the path has become a FIFO.
+/// Every check is made on the one open handle, so replacing the path
+/// meanwhile changes nothing. The open never blocks on a FIFO.
 pub(crate) fn read(path: &CanonicalPath, limit: MemSize) -> Result<String, SecretError> {
     let too_large = |size: u64| SecretError::SourceTooLarge {
         path: path.to_path_buf(),
@@ -138,14 +161,11 @@ pub(crate) fn read(path: &CanonicalPath, limit: MemSize) -> Result<String, Secre
         limit: limit.bytes,
     };
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlag::O_NONBLOCK.bits())
-        .open(path)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => SecretError::SourceMissing(path.to_path_buf()),
-            _ => SecretError::Io(e),
-        })?;
+    let file = open(path).map_err(|e| match e {
+        Errno::ENOENT => SecretError::SourceMissing(path.to_path_buf()),
+        Errno::ELOOP | Errno::ENOTDIR => SecretError::NotRegularFile(path.to_path_buf()),
+        e => SecretError::Io(e.into()),
+    })?;
 
     let meta = file.metadata()?;
     if !meta.is_file() {

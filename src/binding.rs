@@ -32,7 +32,7 @@
 //! `{ dst = "...", template = "..." }` or `{ dst = "...", file = "..." }`,
 //! which can express what the shorthand cannot.
 
-use crate::path::{AbsolutePath, PathError, RelPath};
+use crate::path::{AbsolutePath, ConfinedPath, PathError, RelPath};
 use crate::source::SourcePath;
 use std::fmt;
 use std::str::FromStr;
@@ -247,6 +247,24 @@ impl FileDest {
         match &self.path {
             DestPath::OutRelative(rel) => out.join(rel),
             DestPath::Absolute(abs) => abs.clone(),
+        }
+    }
+
+    /// A relative destination is confined to the output root, an absolute
+    /// one to the directory that holds its file.
+    pub(crate) fn as_file(&self, out: &AbsolutePath) -> ConfinedPath {
+        match &self.path {
+            DestPath::OutRelative(rel) => ConfinedPath::beneath(out.clone(), rel),
+            DestPath::Absolute(abs) => ConfinedPath::beside(abs.clone()),
+        }
+    }
+
+    /// A relative destination is confined to the output root. An absolute
+    /// directory is a root of its own.
+    pub(crate) fn as_dir(&self, out: &AbsolutePath) -> ConfinedPath {
+        match &self.path {
+            DestPath::OutRelative(rel) => ConfinedPath::beneath(out.clone(), rel),
+            DestPath::Absolute(abs) => ConfinedPath::root_dir(abs.clone()),
         }
     }
 }

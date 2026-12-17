@@ -53,7 +53,7 @@ pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
 
     if let Some(status) = &config.status_file {
         debug!("injection complete; creating status file");
-        status.mark_ready()?;
+        status.mark_ready().map_err(SecretError::Write)?;
     }
 
     match config.mode {

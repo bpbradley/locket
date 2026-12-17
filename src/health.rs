@@ -3,7 +3,8 @@
 //! The health is determined by the presence of a "ready" status file,
 //! which is created when all secrets have been successfully materialized.
 //! If the file is absent, the sidecar is considered unhealthy.
-use crate::path::{AbsolutePath, PathError};
+use crate::path::{AbsolutePath, ConfinedPath, PathError};
+use crate::write::{FileWriter, FsMode, WriterError};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use thiserror::Error;
@@ -62,20 +63,52 @@ impl StatusFile {
     pub(crate) fn path(&self) -> &AbsolutePath {
         &self.0
     }
+    /// Whether the status file is there. A link at its path does not
+    /// count, wherever it leads.
     pub fn is_ready(&self) -> bool {
-        self.0.exists()
+        self.0
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
     }
-    pub fn mark_ready(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.0.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.0, b"ready")?;
-        Ok(())
+
+    /// Replaces whatever is at the path. A link there is not written through.
+    pub fn mark_ready(&self) -> Result<(), WriterError> {
+        // Other users run the healthcheck, so the file and the directories
+        // made for it stay readable.
+        let writer = FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
+        writer.atomic_write(&ConfinedPath::beside(self.0.clone()), b"ready")
     }
+
     pub fn clear(&self) -> std::io::Result<()> {
-        if self.0.exists() {
-            std::fs::remove_file(&self.0)?;
+        match std::fs::remove_file(&self.0) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Fixture;
+
+    #[test]
+    fn a_link_at_the_status_path_is_replaced_and_never_counts_as_ready() {
+        let fx = Fixture::new();
+        let target = fx.write("target", "original");
+        let path = fx.root().join("run/ready");
+        std::fs::create_dir(fx.root().join("run")).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let status = StatusFile::new(AbsolutePath::new(&path));
+
+        assert!(!status.is_ready());
+
+        status.mark_ready().unwrap();
+        assert!(status.is_ready());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+
+        status.clear().unwrap();
+        status.clear().unwrap();
+        assert!(!status.is_ready());
     }
 }

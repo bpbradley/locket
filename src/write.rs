@@ -4,17 +4,21 @@
 //! using temporary files and atomic renames to ensure that consumers never
 //! see partially written files. It also ensures that the destination directories
 //! exist with the correct permissions before writing.
-use crate::path::{AbsolutePath, CanonicalPath};
+use crate::path::ConfinedPath;
 use clap::Args;
 use locket_derive::LayeredConfig;
 use nix::unistd::{Gid, Uid};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
+
+mod dir;
+use dir::Dir;
 
 #[derive(Debug, Error)]
 pub enum WriterError {
@@ -23,6 +27,135 @@ pub enum WriterError {
 
     #[error(transparent)]
     Mode(#[from] FsModeError),
+
+    #[error(
+        "{link:?} is a symbolic link inside the output root {root:?}; links are not followed there"
+    )]
+    Unconfined { link: PathBuf, root: PathBuf },
+
+    #[error("{0:?} is not a file inside its output root")]
+    NoFileName(PathBuf),
+}
+
+/// The name of a [`ConfinedPath`] in the open directory that holds it,
+/// reached from the root without following a link.
+struct Entry<'a> {
+    target: &'a ConfinedPath,
+    dir: Dir,
+    name: &'a OsStr,
+    /// The handle of each directory's parent, from the root down, with the
+    /// directory's name.
+    descent: Vec<(Dir, &'a OsStr)>,
+}
+
+impl<'a> Entry<'a> {
+    /// `None` when the root or a directory on the way does not exist.
+    fn existing(target: &'a ConfinedPath) -> Result<Option<Self>, WriterError> {
+        match Self::descend(target, Dir::open, Dir::child) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(WriterError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn descend(
+        target: &'a ConfinedPath,
+        root: impl FnOnce(&Path) -> io::Result<Dir>,
+        enter: impl Fn(&Dir, &OsStr) -> io::Result<Dir>,
+    ) -> Result<Self, WriterError> {
+        let relative = target.relative();
+        let name = relative
+            .file_name()
+            .ok_or_else(|| WriterError::NoFileName(target.path().to_path_buf()))?;
+
+        let mut dir = root(target.root())?;
+        let mut descent = Vec::new();
+        let mut reached = target.root().to_path_buf();
+
+        for directory in relative.parent().into_iter().flat_map(Path::iter) {
+            reached.push(directory);
+            let child = match enter(&dir, directory) {
+                Ok(child) => child,
+                Err(_) if dir.is_link(directory) => {
+                    return Err(WriterError::Unconfined {
+                        link: reached,
+                        root: target.root().to_path_buf(),
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            };
+            descent.push((std::mem::replace(&mut dir, child), directory));
+        }
+
+        Ok(Self {
+            target,
+            dir,
+            name,
+            descent,
+        })
+    }
+
+    fn remove(self, keep: &Path) -> Result<(), WriterError> {
+        match self.dir.remove_file(self.name) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+
+        let prunable = Path::parent(self.target.path())
+            .and_then(|holder| holder.strip_prefix(keep).ok())
+            .map_or(0, |between| between.iter().count());
+        for (holder, directory) in self.descent.iter().rev().take(prunable) {
+            if holder.remove_dir(directory).is_err() {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Removes the file at `target`, then the directories that leaves empty,
+/// deepest first. Pruning stops below `keep`. Neither `keep` nor the root
+/// is ever removed, and a directory that still holds anything stays.
+pub fn remove(target: &ConfinedPath, keep: &Path) -> Result<(), WriterError> {
+    match Entry::existing(target)? {
+        Some(entry) => entry.remove(keep),
+        None => Ok(()),
+    }
+}
+
+/// A file written beside its final name. Removed again unless published.
+struct Temporary<'a> {
+    dir: &'a Dir,
+    name: Option<OsString>,
+    file: File,
+}
+
+impl<'a> Temporary<'a> {
+    fn create(dir: &'a Dir, permissions: FsMode) -> io::Result<Self> {
+        let (file, name) = dir.create_temporary(permissions)?;
+        Ok(Self {
+            dir,
+            name: Some(name),
+            file,
+        })
+    }
+
+    fn publish(mut self, name: &OsStr) -> io::Result<()> {
+        if let Some(temporary) = &self.name {
+            self.dir.rename(temporary, name)?;
+            self.name = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let _ = self.dir.remove_file(name);
+        }
+    }
 }
 
 /// Specific errors related to FsMode parsing and validation.
@@ -112,109 +245,65 @@ impl FileWriter {
     /// Writes data to a temporary file and atomically swaps it into place.
     ///
     /// This ensures that consumers never see a partially written file.
-    /// It also ensures the destination directory exists with the configured permissions.
-    pub fn atomic_write(&self, path: &AbsolutePath, bytes: &[u8]) -> Result<(), WriterError> {
-        let parent = self.prepare(path)?;
+    /// Directories that are missing are created with the configured mode
+    /// and owner. Directories that exist are left as they are.
+    pub fn atomic_write(&self, output: &ConfinedPath, bytes: &[u8]) -> Result<(), WriterError> {
+        let entry = self.entry(output)?;
 
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".tmp.")
-            .permissions(fs::Permissions::from_mode(self.file_mode.into()))
-            .tempfile_in(parent)?;
+        let mut temporary = Temporary::create(&entry.dir, self.file_mode)?;
+        temporary.file.write_all(bytes)?;
+        self.own(&temporary.file)?;
+        temporary.file.sync_all()?;
+        temporary.publish(entry.name)?;
 
-        tmp.write_all(bytes)?;
-
-        self.apply_file_owner(tmp.as_file())?;
-
-        tmp.as_file().sync_all()?;
-        tmp.persist(path).map_err(|e| e.error)?;
-
-        self.sync_dir(parent)?;
-
+        // The file is in place, so a failed sync must not report a failed
+        // write.
+        if let Err(error) = entry.dir.sync() {
+            tracing::warn!(dst = ?output.path(), %error, "could not sync the directory of a written file");
+        }
         Ok(())
     }
 
-    /// Streams data from source to destination using a temporary file for atomicity.
-    pub fn atomic_copy(&self, from: &CanonicalPath, to: &AbsolutePath) -> Result<(), WriterError> {
-        let parent = self.prepare(to)?;
-        let mut source = File::open(from)?;
-
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".tmp.")
-            .permissions(fs::Permissions::from_mode(self.file_mode.into()))
-            .tempfile_in(parent)?;
-
-        io::copy(&mut source, &mut tmp)?;
-        tmp.as_file().sync_all()?;
-
-        tmp.persist(to).map_err(|e| e.error)?;
-        self.sync_dir(parent)?;
-
-        Ok(())
+    /// The entry for `target`, creating the root and every directory on the
+    /// way that is missing.
+    fn entry<'a>(&self, target: &'a ConfinedPath) -> Result<Entry<'a>, WriterError> {
+        Entry::descend(
+            target,
+            |root| self.root(root),
+            |dir, name| self.enter(dir, name),
+        )
     }
 
-    /// Renames a file within the filesystem.
-    /// Note: This cannot change file permissions easily without a race condition,
-    /// so we assume the source file already has the desired permissions
-    /// or we rely on the directory permissions to restrict access.
-    pub fn atomic_move(&self, from: &CanonicalPath, to: &AbsolutePath) -> Result<(), WriterError> {
-        let parent = self.prepare(to)?;
-
-        fs::rename(from, to)?;
-
-        self.sync_dir(parent)?;
-        Ok(())
+    /// Opens `root`, creating it and any ancestors that are missing.
+    fn root(&self, root: &Path) -> io::Result<Dir> {
+        match Dir::open(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+                    return Err(e);
+                };
+                self.enter(&self.root(parent)?, name)
+            }
+            result => result,
+        }
     }
 
-    fn apply_path_owner(&self, path: &Path) -> Result<(), WriterError> {
+    /// Only a directory created here takes the configured mode and owner.
+    fn enter(&self, dir: &Dir, name: &OsStr) -> io::Result<Dir> {
+        match dir.create_child(name, self.dir_mode) {
+            Ok(child) => {
+                self.own(&child)?;
+                Ok(child)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => dir.child(name),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn own(&self, fd: impl AsFd) -> io::Result<()> {
         if let Some(user) = self.user {
-            let (u, g) = user.as_nix();
-            tracing::debug!("Changing owner of {:?} to {:?}:{:?}", path, u, g);
-            nix::unistd::chown(path, Some(u), Some(g)).map_err(std::io::Error::from)?;
+            let (uid, gid) = user.as_nix();
+            nix::unistd::fchown(fd, Some(uid), Some(gid))?;
         }
-        Ok(())
-    }
-
-    fn apply_file_owner(&self, file: &std::fs::File) -> Result<(), WriterError> {
-        if let Some(user) = self.user {
-            let (u, g) = user.as_nix();
-            tracing::debug!("Changing owner of {:?} to {:?}:{:?}", file, u, g);
-            nix::unistd::fchown(file, Some(u), Some(g)).map_err(std::io::Error::from)?;
-        }
-        Ok(())
-    }
-
-    pub fn create_temp_for(
-        &self,
-        dst: &AbsolutePath,
-    ) -> Result<tempfile::NamedTempFile, WriterError> {
-        let parent = self.prepare(dst)?;
-        let temp = tempfile::Builder::new()
-            .prefix(".tmp.")
-            .permissions(fs::Permissions::from_mode(self.file_mode.into()))
-            .tempfile_in(parent)?;
-
-        Ok(temp)
-    }
-
-    /// Ensures parent directory exists and applies configured directory permissions.
-    fn prepare<'a>(&self, path: &'a Path) -> Result<&'a Path, WriterError> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("path has no parent"))?;
-
-        if !parent.exists() {
-            fs::create_dir_all(parent)?;
-
-            let perm = fs::Permissions::from_mode(self.dir_mode.into());
-            fs::set_permissions(parent, perm)?;
-            self.apply_path_owner(parent)?;
-        }
-        Ok(parent)
-    }
-
-    fn sync_dir(&self, dir: &Path) -> Result<(), WriterError> {
-        let file = File::open(dir)?;
-        file.sync_all()?;
         Ok(())
     }
 }
@@ -418,8 +507,15 @@ impl From<FsMode> for u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::AbsolutePath;
     use clap::Parser;
     use nix::unistd::{getgid, getuid};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn beside(path: &Path) -> ConfinedPath {
+        ConfinedPath::beside(AbsolutePath::new(path))
+    }
 
     #[derive(Debug, Parser)]
     struct TestParser {
@@ -492,9 +588,7 @@ mod tests {
 
         let writer = FileWriter::default();
 
-        writer
-            .atomic_write(&AbsolutePath::new(&output), b"data")
-            .unwrap();
+        writer.atomic_write(&beside(&output), b"data").unwrap();
 
         let meta = fs::metadata(&output).unwrap();
         let mode = meta.permissions().mode();
@@ -504,21 +598,51 @@ mod tests {
     }
 
     #[test]
-    fn test_atomic_copy_streaming() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let tmp = AbsolutePath::new(tmp_dir.path());
-        let src = tmp.join("src");
-        let dst = tmp.join("dst");
+    fn every_new_directory_takes_the_configured_mode_and_existing_ones_keep_theirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsolutePath::new(tmp.path().join("root"));
+        fs::create_dir_all(root.join("existing")).unwrap();
+        fs::set_permissions(root.join("existing"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mode =
+            |path: &str| fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o7777;
+        let owner = FsOwner::new(getuid().as_raw(), getgid().as_raw());
+        let writer = FileWriter::new(FsMode::new(0o640), FsMode::new(0o750)).with_user(owner);
 
-        fs::write(&src, b"content").unwrap();
+        let secret = ConfinedPath::beneath(root.clone(), &"existing/a/b/c/secret".parse().unwrap());
+        writer.atomic_write(&secret, b"data").unwrap();
+        // A second write goes through the directories the first one made.
+        writer.atomic_write(&secret, b"again").unwrap();
 
-        let src = src.canonicalize().expect("src must exist");
+        assert_eq!(mode("existing"), 0o755);
+        for created in ["existing/a", "existing/a/b", "existing/a/b/c"] {
+            assert_eq!(mode(created), 0o750, "{created}");
+        }
+        assert_eq!(mode("existing/a/b/c/secret"), 0o640);
+        assert_eq!(
+            fs::read(root.join("existing/a/b/c/secret")).unwrap(),
+            b"again"
+        );
+        let leftovers: Vec<_> = fs::read_dir(root.join("existing/a/b/c"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, ["secret"]);
+    }
 
-        let writer = FileWriter::default();
-        writer.atomic_copy(&src, &dst).unwrap();
+    #[test]
+    fn a_failed_publication_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let taken = tmp.path().join("taken");
+        fs::create_dir(&taken).unwrap();
 
-        let content = fs::read(dst).unwrap();
-        assert_eq!(content, b"content");
+        let result = FileWriter::default().atomic_write(&beside(&taken), b"data");
+
+        assert!(matches!(result, Err(WriterError::Io(_))), "{result:?}");
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["taken"]);
     }
 
     #[test]
@@ -541,7 +665,7 @@ mod tests {
     #[test]
     fn test_writer_applies_ownership() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = AbsolutePath::new(tmp.path().join("owned_file"));
+        let path = beside(&tmp.path().join("owned_file"));
 
         let current_uid = getuid().as_raw();
         let current_gid = getgid().as_raw();
@@ -569,7 +693,10 @@ mod tests {
     #[test]
     fn test_writer_recursive_directory_ownership() {
         let tmp = tempfile::tempdir().unwrap();
-        let dst = AbsolutePath::new(tmp.path().join("subdir/file"));
+        let dst = ConfinedPath::beneath(
+            AbsolutePath::new(tmp.path()),
+            &"subdir/file".parse().unwrap(),
+        );
 
         let current_uid = getuid().as_raw();
         let current_gid = getgid().as_raw();
