@@ -39,11 +39,8 @@ async fn preflight(
 }
 
 pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
-    let mut env_secrets = config.env_overrides;
-    env_secrets.extend(config.env_files);
-
     let max_file_size = config.manager.max_file_size;
-    let (plan, env) = preflight(config.manager, env_secrets).await?;
+    let (plan, env) = preflight(config.manager, config.env).await?;
 
     let provider = config.provider.build().await?;
 

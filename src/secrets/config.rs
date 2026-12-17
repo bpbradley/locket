@@ -1,4 +1,5 @@
 use crate::binding::FileSecret;
+use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags};
 use crate::path::AbsolutePath;
 use crate::secrets::MemSize;
 use crate::write::{FileWriter, FileWriterArgs};
@@ -75,37 +76,9 @@ impl std::fmt::Display for InjectFailurePolicy {
     }
 }
 
-#[derive(Debug, Clone, Args, Deserialize, Serialize, LayeredConfig, Default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, LayeredConfig)]
 #[serde(rename_all = "kebab-case")]
-#[locket(try_into = "SecretManagerConfig")]
-pub struct SecretManagerArgs {
-    /// Secret bindings in the form `[DEST=]SOURCE`
-    ///
-    /// Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory
-    /// on disk. DEST is a path relative to `--out`, or an absolute path.
-    /// A trailing `/` marks a directory destination. Omitting DEST derives
-    /// it from the source file name.
-    ///
-    /// Repeat the flag for multiple bindings. Values provided via the
-    /// environment variable are newline separated.
-    ///
-    /// Example:
-    ///
-    /// ```sh
-    ///     --secret "db_password={{ op://.. }}"
-    ///     --secret "db/db_password={{ op://.. }}"
-    ///     --secret auth_key=@/templates/key.pem
-    ///     --secret /run/secrets/app/=@/templates/app/
-    ///     --secret @/templates/secrets.yaml
-    /// ```
-    #[arg(
-        long,
-        alias = "secret",
-        env = "LOCKET_SECRETS",
-        value_name = "[dest=]{{template}} | [dest=]@path",
-        value_delimiter = '\n',
-        hide_env_values = true
-    )]
+pub struct SecretList {
     #[serde(
         alias = "secret",
         deserialize_with = "crate::binding::bindings",
@@ -131,6 +104,65 @@ pub struct SecretManagerArgs {
         file = \"/templates/app\"
     ")]
     pub secrets: Vec<FileSecret>,
+}
+
+#[derive(Args)]
+pub(crate) struct SecretFlags {
+    /// Secret bindings in the form `[DEST=]SOURCE`
+    ///
+    /// Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory
+    /// on disk. DEST is a path relative to `--out`, or an absolute path.
+    /// A trailing `/` marks a directory destination. Omitting DEST derives
+    /// it from the source file name.
+    ///
+    /// Repeat the flag for multiple bindings.
+    ///
+    /// Example:
+    ///
+    /// ```sh
+    ///     --secret "db_password={{ op://.. }}"
+    ///     --secret "db/db_password={{ op://.. }}"
+    ///     --secret auth_key=@/templates/key.pem
+    ///     --secret /run/secrets/app/=@/templates/app/
+    ///     --secret @/templates/secrets.yaml
+    /// ```
+    #[arg(
+        long,
+        alias = "secret",
+        env = "LOCKET_SECRETS",
+        value_name = "[dest=]{{template}} | [dest=]@path",
+        hide_env_values = true,
+        value_parser = RecordParser::new(str::parse::<FileSecret>),
+        action = clap::ArgAction::Append,
+    )]
+    secrets: Vec<Records<FileSecret>>,
+}
+
+impl FromFlags for SecretList {
+    type Flags = SecretFlags;
+
+    fn from_flags(flags: SecretFlags, _: &clap::ArgMatches) -> Self {
+        Self {
+            secrets: Records::flatten(flags.secrets),
+        }
+    }
+}
+
+args_from_flags!(SecretList);
+
+impl From<SecretList> for Vec<FileSecret> {
+    fn from(list: SecretList) -> Self {
+        list.secrets
+    }
+}
+
+#[derive(Debug, Clone, Args, Deserialize, Serialize, LayeredConfig, Default)]
+#[serde(rename_all = "kebab-case")]
+#[locket(try_into = "SecretManagerConfig")]
+pub struct SecretManagerArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub secrets: SecretList,
 
     /// Directory where secret values (literals) are materialized
     #[arg(long, env = "DEFAULT_SECRET_DIR")]

@@ -1,4 +1,5 @@
-use crate::binding::EnvSecret;
+use crate::binding::{EnvSecret, parse_env_file};
+use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags, interleave};
 use crate::logging::LogLevel;
 use crate::provider::ProviderArgs;
 use clap::{Args, Subcommand};
@@ -13,25 +14,29 @@ pub struct ComposeArgs {
     pub cmd: ComposeCommand,
 }
 
-#[derive(Args, Debug)]
-pub struct UpArgs {
-    /// Provider configuration
-    #[command(flatten)]
-    pub provider: ProviderArgs,
+#[derive(Debug, Clone)]
+pub struct ComposeEnv(Vec<EnvSecret>);
 
+impl From<ComposeEnv> for Vec<EnvSecret> {
+    fn from(env: ComposeEnv) -> Self {
+        env.0
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct ComposeEnvFlags {
     /// Files containing environment variables which may contain secret references
     #[arg(
         long,
         env = "LOCKET_ENV_FILE",
         value_name = "/path/to/.env",
         alias = "env_file",
-        value_delimiter = '\n',
         hide_env_values = true,
         help_heading = None,
-        value_parser = crate::binding::parse_env_file,
+        value_parser = RecordParser::new(parse_env_file),
         action = clap::ArgAction::Append,
     )]
-    pub env_file: Vec<EnvSecret>,
+    env_file: Vec<Records<EnvSecret>>,
 
     /// Environment variable overrides which may contain secret references
     #[arg(
@@ -39,12 +44,35 @@ pub struct UpArgs {
         short = 'e',
         env = "LOCKET_ENV",
         value_name = "KEY=VAL, KEY=@FILE or @/path/to/.env",
-        value_delimiter = '\n',
         hide_env_values = true,
         help_heading = None,
+        value_parser = RecordParser::new(str::parse::<EnvSecret>),
         action = clap::ArgAction::Append,
     )]
-    pub env: Vec<EnvSecret>,
+    env: Vec<Records<EnvSecret>>,
+}
+
+impl FromFlags for ComposeEnv {
+    type Flags = ComposeEnvFlags;
+
+    fn from_flags(flags: ComposeEnvFlags, matches: &clap::ArgMatches) -> Self {
+        Self(interleave(
+            matches,
+            [("env_file", flags.env_file), ("env", flags.env)],
+        ))
+    }
+}
+
+args_from_flags!(ComposeEnv);
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    /// Provider configuration
+    #[command(flatten)]
+    pub provider: ProviderArgs,
+
+    #[command(flatten)]
+    pub env: ComposeEnv,
 
     /// Inject variables with their exact names, without the provider service name prefix
     ///

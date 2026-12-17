@@ -57,6 +57,8 @@ The destination is a POSIX environment variable name. Directory sources are not 
 
 `--env-file /path/.env` is shorthand for `@/path/.env`.
 
+`LOCKET_ENV_FILE` and `LOCKET_ENV` are one entry per line. Inputs from the environment apply first (`LOCKET_ENV_FILE`, then `LOCKET_ENV`), followed by the flags in the order they are written.
+
 Every file named here must be a regular file when the command starts. Directories, FIFOs and devices are rejected.
 
 ## Examples
@@ -71,7 +73,7 @@ locket inject --secret "db/db_pass={{ op://.. }}" --secret "app/=@/tpl/app/"
 
 ### Environment variable
 
-Use one binding per line. In Docker Compose, `|-` strips the trailing newline:
+Use one binding per line. Lines end in LF or CRLF, and a final line ending is optional, so `|` and `|-` both work in Docker Compose. An empty line is an error, and a binding cannot continue onto a second line here. Use the flag or a TOML file for multi-line templates.
 
 ```yaml
 environment:

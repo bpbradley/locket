@@ -1,5 +1,6 @@
 use super::types::MountFlags;
 use crate::binding::{FileSecret, VolumeSecret};
+use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::ProviderArgs;
@@ -57,10 +58,19 @@ pub struct MountOptions {
     pub flags: Option<MountFlags>,
 }
 
-#[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
 #[serde(rename_all = "kebab-case")]
-#[locket(try_into = "VolumeSpec")]
-pub struct VolumeArgs {
+pub struct VolumeSecretList {
+    #[serde(
+        default,
+        deserialize_with = "crate::binding::bindings",
+        alias = "secret"
+    )]
+    pub secrets: Vec<VolumeSecret>,
+}
+
+#[derive(Args)]
+pub(crate) struct VolumeSecretFlags {
     /// Default secrets to mount into the volume
     ///
     /// These will typically be specified in driver_opts for volume.
@@ -69,20 +79,46 @@ pub struct VolumeArgs {
     ///
     /// Destinations are relative to the volume root. Absolute
     /// destinations are rejected.
+    ///
+    /// A value given on the command line is always one binding. The
+    /// environment variable holds one binding per line.
     #[arg(
         long,
         alias = "secret",
         env = "LOCKET_VOLUME_DEFAULT_SECRETS",
         value_name = "[dest=]{{template}} | [dest=]@path",
-        value_delimiter = '\n',
-        hide_env_values = true
+        hide_env_values = true,
+        value_parser = RecordParser::new(str::parse::<VolumeSecret>),
+        action = clap::ArgAction::Append,
     )]
-    #[serde(
-        default,
-        deserialize_with = "crate::binding::bindings",
-        alias = "secret"
-    )]
-    pub secrets: Vec<VolumeSecret>,
+    secrets: Vec<Records<VolumeSecret>>,
+}
+
+impl FromFlags for VolumeSecretList {
+    type Flags = VolumeSecretFlags;
+
+    fn from_flags(flags: VolumeSecretFlags, _: &clap::ArgMatches) -> Self {
+        Self {
+            secrets: Records::flatten(flags.secrets),
+        }
+    }
+}
+
+args_from_flags!(VolumeSecretList);
+
+impl From<VolumeSecretList> for Vec<VolumeSecret> {
+    fn from(list: VolumeSecretList) -> Self {
+        list.secrets
+    }
+}
+
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
+#[serde(rename_all = "kebab-case")]
+#[locket(try_into = "VolumeSpec")]
+pub struct VolumeArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub secrets: VolumeSecretList,
 
     /// Default behavior for file watching.
     ///

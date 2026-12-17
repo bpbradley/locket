@@ -82,6 +82,34 @@ impl BindingError {
             source: source.into(),
         }
     }
+
+    /// This error with nothing of the binding's text in it. A record cut
+    /// from a list by line can be a fragment of a secret, destination
+    /// included.
+    pub(crate) fn without_dest(&self) -> impl fmt::Display + '_ {
+        WithoutDest(self)
+    }
+}
+
+struct WithoutDest<'a>(&'a BindingError);
+
+impl fmt::Display for WithoutDest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            BindingError::InvalidDest {
+                source: DestError::Path(reason),
+                ..
+            } => write!(f, "invalid destination: {reason}"),
+            BindingError::InvalidDest {
+                source: DestError::EnvKey(_),
+                ..
+            } => f.write_str("invalid destination: not an environment variable name"),
+            BindingError::InlineIntoDir(_) => {
+                f.write_str("a directory destination requires a disk source")
+            }
+            other => other.fmt(f),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

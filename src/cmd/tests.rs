@@ -2,7 +2,7 @@
 //! real clap definitions.
 
 use super::{Cli, Command, InjectConfig};
-use crate::binding::{Binding, FileSecret, Source};
+use crate::binding::{Binding, EnvSecret, FileSecret, Source};
 use crate::error::LocketError;
 use crate::secrets::{SecretError, SecretFileManager};
 use crate::testing::{EnvGuard, Fixture, MockProvider};
@@ -48,12 +48,42 @@ fn inject(args: &[&str], env: &[(&str, &str)]) -> Result<InjectConfig, LocketErr
 }
 
 #[cfg(feature = "exec")]
-fn exec(args: &[&str]) -> Result<super::ExecConfig, LocketError> {
-    let _env = isolated(&[]);
+fn exec(args: &[&str], env: &[(&str, &str)]) -> Result<super::ExecConfig, LocketError> {
+    let _env = isolated(env);
     match parse("exec", args)? {
         Command::Exec(args) => args.load(),
         other => panic!("expected the exec subcommand, got {other:?}"),
     }
+}
+
+#[cfg(feature = "compose")]
+fn compose_up(args: &[&str], env: &[(&str, &str)]) -> Result<Vec<EnvSecret>, LocketError> {
+    use super::config::compose::ComposeCommand;
+
+    let _env = isolated(env);
+    let argv = ["locket", "compose", "--project-name", "project", "up"]
+        .into_iter()
+        .chain(PROVIDER.iter().copied())
+        .chain(args.iter().copied())
+        .chain(["service"]);
+    match Cli::try_parse_from(argv).map_err(|e| e.to_string())?.cmd {
+        Command::Compose(compose) => match compose.cmd {
+            ComposeCommand::Up(up) => Ok(up.env.into()),
+            other => panic!("expected `up`, got {other:?}"),
+        },
+        other => panic!("expected the compose subcommand, got {other:?}"),
+    }
+}
+
+#[cfg(any(feature = "exec", feature = "compose"))]
+fn spelled(inputs: &[EnvSecret]) -> Vec<String> {
+    inputs
+        .iter()
+        .map(|input| match serde_json::to_value(input).unwrap() {
+            serde_json::Value::String(text) => text,
+            other => panic!("expected shorthand text, got {other}"),
+        })
+        .collect()
 }
 
 fn sources(secrets: &[FileSecret]) -> Vec<String> {
@@ -76,15 +106,128 @@ fn repeated_flags_each_add_one_binding_and_keep_commas() {
 }
 
 #[test]
-fn newline_splits_a_command_line_value() {
-    let config = inject(&["--secret", "first=a\nsecond=b"], &[]).unwrap();
-    assert_eq!(sources(&config.manager.secrets), ["a", "b"]);
+fn a_command_line_value_is_one_binding_however_many_lines_it_has() {
+    let config = inject(&["--secret", "config=first\nother=second"], &[]).unwrap();
+    assert_eq!(sources(&config.manager.secrets), ["first\nother=second"]);
 }
 
 #[test]
-fn newline_splits_an_environment_list() {
-    let config = inject(&[], &[("LOCKET_SECRETS", "first=a,b\nsecond=c")]).unwrap();
-    assert_eq!(sources(&config.manager.secrets), ["a,b", "c"]);
+fn an_environment_list_holds_one_binding_per_line() {
+    let listed = |list: &str| {
+        inject(&[], &[("LOCKET_SECRETS", list)]).map(|config| sources(&config.manager.secrets))
+    };
+
+    assert_eq!(
+        listed("config=first\nother=second").unwrap(),
+        ["first", "second"]
+    );
+    assert_eq!(listed("a=1,2  \r\nb=3\r\n").unwrap(), ["1,2  ", "3"]);
+    assert_eq!(listed("a=1\n").unwrap(), ["1"]);
+    assert!(listed("").unwrap().is_empty());
+
+    for broken in ["a=1\n\nb=2", "a=1\ninline-marker continues", "a=1\n\n"] {
+        let error = listed(broken).unwrap_err().to_string();
+        assert!(error.contains("line 2 of LOCKET_SECRETS"), "{error}");
+        assert!(!error.contains("inline-marker"), "{error}");
+    }
+}
+
+#[test]
+fn a_rejected_value_is_named_by_its_flag_and_never_quoted() {
+    let error = inject(&["--secret", "inline-marker"], &[])
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("--secrets"), "{error}");
+    assert!(error.contains("missing destination"), "{error}");
+    assert!(!error.contains("inline-marker"), "{error}");
+
+    // A line of a list can be the continuation of a longer value, so not
+    // even its destination is shown.
+    let list = [("LOCKET_SECRETS", "key=first line\nline-marker/../x=rest")];
+    let error = inject(&[], &list).unwrap_err().to_string();
+
+    assert!(error.contains("line 2 of LOCKET_SECRETS"), "{error}");
+    assert!(error.contains("path cannot contain `..`"), "{error}");
+    assert!(!error.contains("line-marker"), "{error}");
+}
+
+#[test]
+fn help_names_a_list_variable_without_its_value() {
+    let _env = isolated(&[("LOCKET_SECRETS", "key=inline-marker")]);
+    let help = Cli::command()
+        .find_subcommand_mut("inject")
+        .expect("inject is a subcommand")
+        .render_long_help()
+        .to_string();
+
+    assert!(help.contains("LOCKET_SECRETS"), "{help}");
+    assert!(!help.contains("inline-marker"), "{help}");
+}
+
+#[cfg(all(feature = "exec", feature = "compose"))]
+#[test]
+fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+    let cases: [Case; 7] = [
+        // Command-line occurrences keep the order they were written in.
+        (
+            &[
+                "--env-file",
+                "a",
+                "-e",
+                "@b",
+                "--env-file",
+                "c",
+                "-e",
+                "K=v",
+            ],
+            &[],
+            &["@a", "@b", "@c", "K=v"],
+        ),
+        // Between the two variables, files come first.
+        (
+            &[],
+            &[("LOCKET_ENV", "@c\nK=v"), ("LOCKET_ENV_FILE", "a\nb\n")],
+            &["@a", "@b", "@c", "K=v"],
+        ),
+        // The environment applies before the command line.
+        (&["-e", "@b"], &[("LOCKET_ENV_FILE", "a")], &["@a", "@b"]),
+        (&["--env-file", "b"], &[("LOCKET_ENV", "@a")], &["@a", "@b"]),
+        // A flag written out replaces its own variable, not the other one.
+        (
+            &["-e", "@b"],
+            &[("LOCKET_ENV", "@a"), ("LOCKET_ENV_FILE", "f")],
+            &["@f", "@b"],
+        ),
+        (&["-e", "K=one\nL=two"], &[], &["K=one\nL=two"]),
+        (&["--env", "K=v", "--env", "L=w"], &[], &["K=v", "L=w"]),
+    ];
+
+    for (args, env, expected) in cases {
+        let exec = exec(&[args, &["--", "true"]].concat(), env).unwrap();
+        assert_eq!(spelled(&exec.env), expected, "exec {args:?} {env:?}");
+
+        let compose = compose_up(args, env).unwrap();
+        assert_eq!(spelled(&compose), expected, "compose up {args:?} {env:?}");
+    }
+
+    let long_names = exec(
+        &["--env-files", "a", "--env-overrides", "K=v", "--", "true"],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(spelled(&long_names.env), ["@a", "K=v"]);
+    assert_eq!(
+        spelled(&compose_up(&["--env_file", "a"], &[]).unwrap()),
+        ["@a"]
+    );
+
+    let error = compose_up(&[], &[("LOCKET_ENV_FILE", "a\n\nb")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("line 2 of LOCKET_ENV_FILE"), "{error}");
 }
 
 #[test]
@@ -185,6 +328,14 @@ fn volume_defaults_reject_destinations_outside_the_volume() {
         let env = volume(&[], &[("LOCKET_VOLUME_DEFAULT_SECRETS", &binding)]).unwrap_err();
         assert!(env.contains("invalid destination"), "{env}");
     }
+
+    let list = |list: &str| volume(&[], &[("LOCKET_VOLUME_DEFAULT_SECRETS", list)]);
+    assert_eq!(list("db/pass=text\r\ndb/user=text\n"), Ok(true));
+    let empty_line = list("db/pass=text\n\ndb/user=text").unwrap_err();
+    assert!(
+        empty_line.contains("line 2 of LOCKET_VOLUME_DEFAULT_SECRETS"),
+        "{empty_line}"
+    );
 }
 
 #[tokio::test]
@@ -247,15 +398,18 @@ async fn exec_never_overwrites_an_env_input_or_starts_the_child() {
         ["--env-file".to_string(), fx.expand("{root}/app.env")],
         ["--env".to_string(), fx.expand("NAME=@{root}/app.env")],
     ] {
-        let config = exec(&[
-            &env_input[0],
-            &env_input[1],
-            "--secret",
-            &overwrite,
-            "--",
-            "touch",
-            &started.to_string_lossy(),
-        ])
+        let config = exec(
+            &[
+                &env_input[0],
+                &env_input[1],
+                "--secret",
+                &overwrite,
+                "--",
+                "touch",
+                &started.to_string_lossy(),
+            ],
+            &[],
+        )
         .unwrap();
 
         assert!(matches!(
@@ -284,7 +438,11 @@ async fn exec_requires_regular_files_for_every_env_input() {
             ["--env", "NAME=@{root}/{input}"],
         ] {
             let value = fx.expand(&value.replace("{input}", input));
-            let config = exec(&[flag, &value, "--", "touch", &started.to_string_lossy()]).unwrap();
+            let config = exec(
+                &[flag, &value, "--", "touch", &started.to_string_lossy()],
+                &[],
+            )
+            .unwrap();
 
             let result = super::exec::run(config).await;
 
@@ -317,4 +475,32 @@ fn toml_errors_name_the_place_without_quoting_the_line() {
     assert!(error.contains("locket.toml"), "{error}");
     assert!(error.contains("line 2, column"), "{error}");
     assert!(!error.contains("inline-marker"), "{error}");
+}
+
+#[cfg(feature = "exec")]
+#[test]
+fn exec_configuration_keys_feed_the_same_ordered_list() {
+    let fx = Fixture::new();
+    let forms = [
+        "env-file = \"a\"\nenv = [\"K=v\"]\n",
+        "env-files = [\"a\"]\n[env]\nK = \"v\"\n",
+        "[exec]\nenv-files = [\"a\"]\nenv-overrides = [\"K=v\"]\n",
+    ];
+
+    for form in forms {
+        let path = fx.write("locket.toml", form);
+        let config = exec(
+            &[
+                "--config",
+                &path.to_string_lossy(),
+                "-e",
+                "@b",
+                "--",
+                "true",
+            ],
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("form must parse: {e}\n{form}"));
+        assert_eq!(spelled(&config.env), ["@a", "K=v", "@b"], "{form}");
+    }
 }
