@@ -4,6 +4,12 @@
 //! or system env vars) and the `SecretsProvider`. It parses, detects secret references,
 //! fetches them, and constructs a `HashMap` translating references to boxed SecretStrings,
 //! which can be exposed by the caller for process injection.
+//!
+//! Dotenv files apply first, then named bindings (`KEY=text`,
+//! `KEY=@file`), each group in list order. The last value for a key wins.
+//!
+//! Every file must exist at startup. While a command is watched, a file
+//! that disappears stops contributing until it returns.
 
 use crate::binding::{Binding, BindingError, EnvKey, EnvKeyError, EnvSecret, Source};
 use crate::path::{AbsolutePath, CanonicalPath};
@@ -46,87 +52,100 @@ pub enum EnvError {
     Join(#[from] tokio::task::JoinError),
 }
 
-/// One source of environment variables, with its disk path resolved.
-#[derive(Clone)]
-enum EnvInput {
-    Inline { key: EnvKey, template: String },
-    File { key: EnvKey, path: CanonicalPath },
-    Dotenv(CanonicalPath),
+enum NamedSource {
+    Inline(String),
+    File(CanonicalPath),
 }
 
-/// The environment inputs of one invocation, in the order they apply.
-///
-/// Building a plan finds every configured file on disk. It needs no
-/// provider and resolves nothing.
-#[derive(Clone)]
+/// What a missing planned file means when it is read.
+#[derive(Clone, Copy)]
+enum Absence {
+    Fatal,
+    Tolerated,
+}
+
+impl Absence {
+    fn read(self, path: &CanonicalPath, limit: MemSize) -> Result<Option<String>, SecretError> {
+        match (source::read(path, limit), self) {
+            (Ok(content), _) => Ok(Some(content)),
+            (Err(SecretError::SourceMissing(_)), Self::Tolerated) => {
+                tracing::warn!(source = %path, "env source is gone; its variables are omitted");
+                Ok(None)
+            }
+            (Err(e), _) => Err(e),
+        }
+    }
+}
+
+/// Building a plan looks up every configured file. It needs no provider.
 pub struct EnvPlan {
-    inputs: Vec<EnvInput>,
+    dotenv: Vec<CanonicalPath>,
+    named: Vec<(EnvKey, NamedSource)>,
 }
 
 impl EnvPlan {
-    pub fn new(secrets: Vec<EnvSecret>) -> Result<Self, EnvError> {
-        let inputs = secrets
-            .into_iter()
-            .map(|secret| {
-                Ok(match secret.into_binding() {
-                    Binding::Bound {
-                        dst,
-                        src: Source::Inline(template),
-                    } => EnvInput::Inline { key: dst, template },
-                    Binding::Bound {
-                        dst,
-                        src: Source::Disk(path),
-                    } => EnvInput::File {
-                        key: dst,
-                        path: ResolvedFile::find(&path)?.into_path(),
-                    },
-                    Binding::Anonymous(path) => {
-                        EnvInput::Dotenv(ResolvedFile::find(&path)?.into_path())
-                    }
-                })
-            })
-            .collect::<Result<_, EnvError>>()?;
+    pub fn new(inputs: Vec<EnvSecret>) -> Result<Self, EnvError> {
+        let mut plan = Self {
+            dotenv: Vec::new(),
+            named: Vec::new(),
+        };
 
-        Ok(Self { inputs })
+        for input in inputs {
+            match input.into_binding() {
+                Binding::Anonymous(path) => {
+                    plan.dotenv.push(ResolvedFile::find(&path)?.into_path())
+                }
+                Binding::Bound {
+                    dst,
+                    src: Source::Inline(template),
+                } => plan.named.push((dst, NamedSource::Inline(template))),
+                Binding::Bound {
+                    dst,
+                    src: Source::Disk(path),
+                } => {
+                    let file = ResolvedFile::find(&path)?.into_path();
+                    plan.named.push((dst, NamedSource::File(file)));
+                }
+            }
+        }
+
+        Ok(plan)
     }
 
     pub fn files(&self) -> impl Iterator<Item = &CanonicalPath> {
-        self.inputs.iter().filter_map(|input| match input {
-            EnvInput::File { path, .. } | EnvInput::Dotenv(path) => Some(path),
-            EnvInput::Inline { .. } => None,
-        })
+        let named = self.named.iter().filter_map(|(_, source)| match source {
+            NamedSource::File(path) => Some(path),
+            NamedSource::Inline(_) => None,
+        });
+        self.dotenv.iter().chain(named)
     }
 
-    /// Reads every input into raw, unresolved values. Later inputs
-    /// override earlier ones.
-    fn read(&self, limit: MemSize) -> Result<HashMap<EnvKey, String>, EnvError> {
+    /// Reads every input into raw, unresolved values.
+    fn read(&self, limit: MemSize, absence: Absence) -> Result<HashMap<EnvKey, String>, EnvError> {
         let mut values = HashMap::new();
 
-        for input in &self.inputs {
-            match input {
-                EnvInput::Inline { key, template } => {
-                    values.insert(key.clone(), template.clone());
-                }
-                EnvInput::File { key, path } => {
-                    if let Some(content) = read(path, limit)? {
-                        values.insert(key.clone(), content);
-                    }
-                }
-                EnvInput::Dotenv(path) => {
-                    let Some(content) = read(path, limit)? else {
-                        continue;
-                    };
-                    let cursor = std::io::Cursor::new(content.as_bytes());
-                    for item in dotenvy::from_read_iter(cursor) {
-                        let (key, value) = item.map_err(|e| syntax_error(path, e))?;
-                        let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
-                            key,
-                            file: path.to_path_buf(),
-                            source,
-                        })?;
-                        values.insert(key, value);
-                    }
-                }
+        for path in &self.dotenv {
+            let Some(content) = absence.read(path, limit)? else {
+                continue;
+            };
+            for item in dotenvy::from_read_iter(content.as_bytes()) {
+                let (key, value) = item.map_err(|e| syntax_error(path, e))?;
+                let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
+                    key,
+                    file: path.to_path_buf(),
+                    source,
+                })?;
+                values.insert(key, value);
+            }
+        }
+
+        for (key, source) in &self.named {
+            let value = match source {
+                NamedSource::Inline(template) => Some(template.clone()),
+                NamedSource::File(path) => absence.read(path, limit)?,
+            };
+            if let Some(value) = value {
+                values.insert(key.clone(), value);
             }
         }
 
@@ -136,7 +155,7 @@ impl EnvPlan {
 
 #[derive(Clone)]
 pub struct EnvManager {
-    plan: EnvPlan,
+    plan: Arc<EnvPlan>,
     provider: Arc<dyn SecretsProvider>,
     limit: MemSize,
 }
@@ -150,16 +169,15 @@ pub struct EnvManager {
 /// 4. Batch fetching the secrets from the provider.
 /// 5. Returning a fully resolved map of environment variables safe for injection.
 impl EnvManager {
-    /// Create a new manager for a planned set of environment inputs.
+    /// Files are read up to the default size limit.
     pub fn new(plan: EnvPlan, provider: Arc<dyn SecretsProvider>) -> Self {
         Self {
-            plan,
+            plan: Arc::new(plan),
             provider,
-            limit: MemSize::MAX,
+            limit: MemSize::default(),
         }
     }
 
-    /// Bound the size of file-backed sources.
     pub fn with_limit(mut self, limit: MemSize) -> Self {
         self.limit = limit;
         self
@@ -184,7 +202,7 @@ impl EnvManager {
             .any(|file| file.as_path() == path.as_path())
     }
 
-    /// Resolves the current environment state into a map of secure strings.
+    /// Every planned file must be readable.
     ///
     /// This method performs I/O to read files and network requests to fetch secrets.
     /// This is done in two passes on the secret sources:
@@ -197,9 +215,21 @@ impl EnvManager {
     /// # Errors
     /// Returns `EnvError` if file reading fails, parsing fails, or the provider encounters an error.
     pub async fn resolve(&self) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
+        self.resolve_with(Absence::Fatal).await
+    }
+
+    /// A file that has disappeared contributes nothing.
+    pub async fn reload(&self) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
+        self.resolve_with(Absence::Tolerated).await
+    }
+
+    async fn resolve_with(
+        &self,
+        absence: Absence,
+    ) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
         let plan = self.plan.clone();
         let limit = self.limit;
-        let map = tokio::task::spawn_blocking(move || plan.read(limit)).await??;
+        let map = tokio::task::spawn_blocking(move || plan.read(limit, absence)).await??;
         let mut references = HashSet::new();
 
         for v in map.values() {
@@ -262,37 +292,99 @@ fn syntax_error(file: &CanonicalPath, error: dotenvy::Error) -> EnvError {
     }
 }
 
-/// Reads an env input. A file that has disappeared since the plan was built
-/// contributes nothing.
-fn read(path: &CanonicalPath, limit: MemSize) -> Result<Option<String>, SecretError> {
-    match source::read(path, limit) {
-        Ok(content) => Ok(Some(content)),
-        Err(SecretError::SourceMissing(_)) => {
-            tracing::warn!(source = %path, "env source missing; its variables are omitted");
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{Fixture, MockProvider};
+    use std::collections::BTreeMap;
+
+    fn manager(fx: &Fixture, inputs: &[&str]) -> EnvManager {
+        let inputs = inputs
+            .iter()
+            .map(|input| fx.expand(input).parse().unwrap())
+            .collect();
+        EnvManager::new(
+            EnvPlan::new(inputs).unwrap(),
+            Arc::new(MockProvider::default()),
+        )
+    }
+
+    fn exposed(resolved: HashMap<EnvKey, SecretString>) -> BTreeMap<String, String> {
+        resolved
+            .into_iter()
+            .map(|(key, value)| (key.as_ref().to_string(), value.expose_secret().to_string()))
+            .collect()
+    }
+
+    fn expected<const N: usize>(entries: [(&str, &str); N]) -> BTreeMap<String, String> {
+        entries.map(|(k, v)| (k.to_string(), v.to_string())).into()
+    }
 
     #[tokio::test]
-    async fn dotenv_syntax_errors_do_not_quote_the_line() {
+    async fn a_file_removed_during_a_watch_yields_to_earlier_inputs_until_it_returns() {
         let fx = Fixture::new();
-        let file = fx.write("app.env", "GOOD=1\nBAD='inline-marker\n");
-        let binding = format!("@{}", file.display()).parse().unwrap();
-        let plan = EnvPlan::new(vec![binding]).unwrap();
+        fx.write("a.env", "FOO=a\nONLY_A=1\n");
+        let b = fx.write("b.env", "FOO=first\nONLY_B=1\nFOO=b\n");
+        let value = fx.write("value", "from a file");
+        let env = manager(
+            &fx,
+            &["@{root}/a.env", "@{root}/b.env", "NAMED=@{root}/value"],
+        );
+        let complete = expected([
+            ("FOO", "b"),
+            ("ONLY_A", "1"),
+            ("ONLY_B", "1"),
+            ("NAMED", "from a file"),
+        ]);
+        assert_eq!(exposed(env.resolve().await.unwrap()), complete);
 
-        let error = EnvManager::new(plan, Arc::new(MockProvider::default()))
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_file(&value).unwrap();
+
+        assert_eq!(
+            exposed(env.reload().await.unwrap()),
+            expected([("FOO", "a"), ("ONLY_A", "1")])
+        );
+        assert!(matches!(
+            env.resolve().await,
+            Err(EnvError::Secret(SecretError::SourceMissing(_)))
+        ));
+
+        fx.write("b.env", "FOO=first\nONLY_B=1\nFOO=b\n");
+        fx.write("value", "from a file");
+        assert_eq!(exposed(env.reload().await.unwrap()), complete);
+    }
+
+    #[tokio::test]
+    async fn unusable_dotenv_files_are_errors_that_do_not_quote_their_content() {
+        let fx = Fixture::new();
+        fx.write("syntax.env", "GOOD=1\nBAD='inline-marker\n");
+        fx.write("key.env", "NOT.A.NAME=inline-marker\n");
+        fx.write("large.env", "FOO=inline-marker\n");
+
+        let syntax = manager(&fx, &["@{root}/syntax.env"]).resolve().await;
+        let key = manager(&fx, &["@{root}/key.env"]).resolve().await;
+        let large = manager(&fx, &["@{root}/large.env"])
+            .with_limit(MemSize::new(8))
             .resolve()
-            .await
-            .unwrap_err();
+            .await;
 
-        assert!(matches!(error, EnvError::Syntax { .. }), "{error:?}");
-        assert!(!error.to_string().contains("inline-marker"), "{error}");
+        assert!(matches!(syntax, Err(EnvError::Syntax { .. })), "{syntax:?}");
+        assert!(matches!(key, Err(EnvError::InvalidKey { .. })), "{key:?}");
+        assert!(
+            matches!(
+                large,
+                Err(EnvError::Secret(SecretError::SourceTooLarge {
+                    limit: 8,
+                    ..
+                }))
+            ),
+            "{large:?}"
+        );
+        for result in [syntax, key, large] {
+            let error = result.unwrap_err();
+            let report = format!("{error} {error:?}");
+            assert!(!report.contains("inline-marker"), "{report}");
+        }
     }
 }

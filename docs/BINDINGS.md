@@ -28,22 +28,17 @@ Relative destinations are placed inside `--out` (shown as `$out` below, default 
 | `certs/=@/tpl/key.pem` | `$out/certs/key.pem` (file placed inside directory, keeps its name) |
 | `app/=@/tpl/app/` | directory tree written under `$out/app/` |
 | `/run/secrets/app/=@/tpl/app/` | directory tree written under `/run/secrets/app/` |
-| `@/tpl/secrets.yaml` | `$out/secrets.yaml` (name taken from the path as written) |
+| `@/tpl/secrets.yaml` | `$out/secrets.yaml` (name taken from file) |
 | `@/tpl/` | directory tree written under `$out/` |
 
 Rules:
 
 1. A trailing `/` on the destination means a directory. If the source is a directory, the destination is always treated as a directory either way.
-2. Files and directories on disk must exist at startup, and must be regular files or directories. Relative destinations cannot contain `..` and always stay inside `$out`.
+2. Files and directories on disk must exist at startup. Relative destinations cannot contain `..` and always stay inside `$out`.
 3. An inline template cannot target a directory (there is no filename to use) and cannot omit its destination.
 4. Each file or directory on disk can only be bound once. Binding the same source path twice fails at startup. To write one secret to multiple files, use separate inline bindings.
 5. When bindings overlap, a binding for a specific file beats a directory binding, and a more specific directory source beats a parent directory.
-6. A destination can never overwrite an input. Startup fails if a destination is one of the source files, lies inside a source directory, or is a directory that contains a source. Symbolic links are resolved first, so an alias does not hide an overlap. The same applies to env files read by `exec` and to the status file written by `inject`.
-
-7. A source that is a symbolic link is read through the link, but a derived file name comes from the path as written. `@/tpl/current.pem` produces `$out/current.pem` even when `current.pem` links to `v3.pem`.
-8. Every source is read once per injection, up to `--max-file-size`. A source that is too large, is not valid UTF-8 or cannot be read is an error and is never copied to its destination. The `passthrough` policy only covers secrets the provider fails to resolve.
-
-Everything above is checked before the provider is contacted and before anything is written, so a configuration error leaves the disk untouched.
+6. A destination can never overwrite a source. It cannot be a source file, sit inside a source directory, or contain one.
 
 ## Environment destinations (`exec`, `compose`)
 
@@ -57,9 +52,7 @@ The destination is a POSIX environment variable name. Directory sources are not 
 
 `--env-file /path/.env` is shorthand for `@/path/.env`.
 
-`LOCKET_ENV_FILE` and `LOCKET_ENV` are one entry per line. Inputs from the environment apply first (`LOCKET_ENV_FILE`, then `LOCKET_ENV`), followed by the flags in the order they are written.
-
-Every file named here must be a regular file when the command starts. Directories, FIFOs and devices are rejected.
+When a variable is set more than once, dotenv files apply first and named bindings (`KEY=...`) apply after them. Within each group the later one wins, where the order is configuration files, then environment variables, then flags as written.
 
 ## Examples
 
@@ -73,7 +66,7 @@ locket inject --secret "db/db_pass={{ op://.. }}" --secret "app/=@/tpl/app/"
 
 ### Environment variable
 
-Use one binding per line. Lines end in LF or CRLF, and a final line ending is optional, so `|` and `|-` both work in Docker Compose. An empty line is an error, and a binding cannot continue onto a second line here. Use the flag or a TOML file for multi-line templates.
+Use one binding per line. A template that spans several lines needs the flag or a TOML file.
 
 ```yaml
 environment:
@@ -93,7 +86,7 @@ secrets = [
 ]
 ```
 
-Table form maps destinations directly to sources. Every key is a destination, and a value starting with `@` is a path on disk:
+Table form maps destinations directly to sources:
 
 ```toml
 [secrets]
@@ -102,15 +95,7 @@ db_pass = "{{ op://.. }}"
 "certs/" = "@/tpl/cert.pem"
 ```
 
-A table has no order and cannot name one destination twice. Use the list form when order matters.
-
-A structured entry takes `dst` (optional when using `file`) and exactly one of `template` or `file`. `template` is always treated as literal text with no `@` handling, which makes it useful when a value starts with `@` or a destination contains `=`. Structured entries belong in a list. In the table form, `dst`, `template` and `file` are ordinary destination names:
-
-```toml
-[[secrets]]
-dst = "motd"
-template = "@everyone: deploys are frozen"
-```
+A structured entry takes `dst` (optional when using `file`) and exactly one of `template` or `file`. `template` is always treated as literal text with no `@` handling, which makes it useful when a value starts with `@` or a destination contains `=`.
 
 ### Volume `driver_opts`
 
@@ -121,4 +106,4 @@ driver_opts:
   secret.db/db_pass: "{{ op://.. }}"
 ```
 
-Destinations are relative to the volume root. An absolute destination or one containing `..` is rejected when the volume is created, so a volume can never write outside itself. This also applies to the plugin's default secrets.
+Destinations are relative to the volume root.
