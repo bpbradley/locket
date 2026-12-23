@@ -36,6 +36,7 @@ services:
       - out-bws:/run/secrets/locket
     command: # Or use environment variables
       - "--bws-token=file:/run/secrets/bws_token"
+      - "--secret=@/templates/"
 secrets:
   bws_token:
     file: /etc/tokens/bws

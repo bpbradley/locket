@@ -106,6 +106,7 @@ services:
       - "--bao-url=https://openbao.example.com"
       - "--bao-role-id=00000000-0000-0000-0000-000000000000"
       - "--bao-secret-id=file:/run/secrets/bao_secret_id"
+      - "--secret=@/templates/"
 secrets:
   bao_secret_id:
     file: /etc/tokens/bao-secret-id

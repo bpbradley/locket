@@ -96,6 +96,7 @@ impl LocketExitCode {
             SecretError::Loop { .. } => sysexits::ExitCode::Usage.into(),
             SecretError::Destructive { .. } => sysexits::ExitCode::Usage.into(),
             SecretError::Overwrite { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::NoBindings => sysexits::ExitCode::Usage.into(),
             SecretError::Lookup(_) => sysexits::ExitCode::IoErr.into(),
             SecretError::Parse(_) => sysexits::ExitCode::DataErr.into(),
             SecretError::Write(_) => sysexits::ExitCode::IoErr.into(),

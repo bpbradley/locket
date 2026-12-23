@@ -64,6 +64,7 @@ services:
       - "--infisical-client-id=c74d3ea3-d189-43f0-96bb-649fa27bee30"
       - "--infisical-default-environment=prod"
       - "--infisical-default-project-id=6ca04a90-e171-41c2-b838-fa0d951822e3"
+      - "--secret=@/templates/"
 secrets:
   connect_token:
     file: /etc/tokens/infisical

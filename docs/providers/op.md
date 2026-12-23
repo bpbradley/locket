@@ -53,6 +53,7 @@ services:
       - out-op:/run/secrets/locket
     command: # Or use environment variables
       - "--op-token=file:/run/secrets/op_token"
+      - "--secret=@/templates/"
 secrets:
   op_token:
     file: /etc/tokens/op

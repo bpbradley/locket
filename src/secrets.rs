@@ -40,6 +40,11 @@ pub enum SecretError {
         limit: u64,
     },
 
+    #[error(
+        "no secrets are configured, so there is nothing to inject. Add a binding such as `--secret @/templates/`"
+    )]
+    NoBindings,
+
     #[error("collision detected: {dst:?} is the destination of both {first} and {second}")]
     Collision {
         first: String,

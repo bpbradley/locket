@@ -1,13 +1,18 @@
 //! Healthcheck probe for the `locket inject` sidecar service.
 //!
-//! The health is determined by the presence of a "ready" status file,
-//! which is created when all secrets have been successfully materialized.
-//! If the file is absent, the sidecar is considered unhealthy.
+//! The status file means the injection at startup has finished. It is
+//! withdrawn at the next start, and it does not track later watch updates.
 use crate::path::{AbsolutePath, ConfinedPath, PathError};
 use crate::write::{FileWriter, FsMode, WriterError};
+use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::str::FromStr;
 use thiserror::Error;
+
+const MARKER: &[u8] = b"ready";
 
 #[derive(Debug, Error)]
 pub enum HealthError {
@@ -63,12 +68,9 @@ impl StatusFile {
     pub(crate) fn path(&self) -> &AbsolutePath {
         &self.0
     }
-    /// Whether the status file is there. A link at its path does not
-    /// count, wherever it leads.
+    /// Only a regular file holding the marker counts, never a link.
     pub fn is_ready(&self) -> bool {
-        self.0
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_file())
+        self.holds_marker()
     }
 
     /// Replaces whatever is at the path. A link there is not written through.
@@ -76,14 +78,33 @@ impl StatusFile {
         // Other users run the healthcheck, so the file and the directories
         // made for it stay readable.
         let writer = FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
-        writer.atomic_write(&ConfinedPath::beside(self.0.clone()), b"ready")
+        writer.atomic_write(&ConfinedPath::beside(self.0.clone()), MARKER)
     }
 
-    pub fn clear(&self) -> std::io::Result<()> {
+    /// Removes only a marker file, so a mistaken path never costs a file.
+    pub fn retract(&self) -> std::io::Result<()> {
+        if !self.holds_marker() {
+            return Ok(());
+        }
         match std::fs::remove_file(&self.0) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+
+    fn holds_marker(&self) -> bool {
+        let limit = MARKER.len() as u64 + 1;
+        let mut content = Vec::with_capacity(MARKER.len());
+        OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(&self.0)
+            .and_then(|file| {
+                let regular = file.metadata()?.is_file();
+                file.take(limit).read_to_end(&mut content)?;
+                Ok(regular)
+            })
+            .is_ok_and(|regular| regular && content == MARKER)
     }
 }
 
@@ -107,8 +128,14 @@ mod tests {
         assert!(status.is_ready());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
 
-        status.clear().unwrap();
-        status.clear().unwrap();
+        status.retract().unwrap();
+        status.retract().unwrap();
         assert!(!status.is_ready());
+
+        // A file that is not a marker is neither ready nor removed.
+        std::fs::write(&path, "something else").unwrap();
+        assert!(!status.is_ready());
+        status.retract().unwrap();
+        assert!(path.exists());
     }
 }

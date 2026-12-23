@@ -19,31 +19,48 @@ pub async fn inject(config: InjectConfig) -> Result<(), LocketError> {
     run(config).await
 }
 
-/// Checks everything the invocation reads and writes against each other.
-/// Nothing on disk has changed when this fails.
+/// Nothing on disk has changed when this fails, except that the status
+/// file of an earlier run is withdrawn so a failed start never looks ready.
+/// It is left alone only when its own path is unsafe.
 async fn preflight(
     manager: SecretManagerConfig,
     status: Option<StatusFile>,
 ) -> Result<InjectionPlan, SecretError> {
     tokio::task::spawn_blocking(move || {
-        let plan = InjectionPlan::new(manager)?;
-        match status {
-            Some(status) => plan.claim(status.path(), "status file"),
-            None => Ok(plan),
-        }
+        let plan = bound(manager).and_then(InjectionPlan::new);
+        let Some(status) = status else {
+            return plan;
+        };
+        let plan = match plan {
+            Ok(plan) => plan.claim(status.path(), "status file")?,
+            Err(e) => {
+                withdraw(&status);
+                return Err(e);
+            }
+        };
+        withdraw(&status);
+        Ok(plan)
     })
     .await?
 }
 
+/// `inject` only publishes files, so a configuration that binds none is a
+/// mistake. Left alone it would write nothing and still report ready.
+fn bound(manager: SecretManagerConfig) -> Result<SecretManagerConfig, SecretError> {
+    if manager.secrets.is_empty() {
+        return Err(SecretError::NoBindings);
+    }
+    Ok(manager)
+}
+
+fn withdraw(status: &StatusFile) {
+    if let Err(e) = status.retract() {
+        error!(error = %e, "failed to clear the status file of an earlier run");
+    }
+}
+
 pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
     let plan = preflight(config.manager, config.status_file.clone()).await?;
-
-    if let Some(status) = &config.status_file {
-        debug!("clearing existing status file at startup");
-        status.clear().unwrap_or_else(|e| {
-            error!(error=%e, "failed to clear status file on startup");
-        });
-    }
 
     let provider = config.provider.build().await?;
 

@@ -40,6 +40,7 @@ services:
     command: # Or use environment variables
       - "--connect-token=file:/run/secrets/connect_token"
       - "--connect-host=https://connect.example.com"
+      - "--secret=@/templates/"
 secrets:
   connect_token:
     file: /etc/tokens/connect

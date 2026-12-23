@@ -43,7 +43,7 @@ In sidecar mode, locket runs as a separate container alongside your application 
 1. Adjust your config files to carry *secret references* instead of raw sensitive data, which are safe to commit directly to revision control (i.e `{{ op://vault/keys/privatekey?ssh-format=openssh }}`)
 1. Configure locket to use your secrets provider, or just use the docker image tag for your provider.
 1. Mount your templates containing secret references for locket to read, i.e. `./templates:/templates:ro`, and mount an output directory for the secrets to be placed (usually a named tmpfs volume, or some secure location) `secrets-store:/run/secrets/locket`
-1. Finally, bind your templates to outputs. A binding is `DEST=SOURCE`, where `@` marks a disk source: `--secret /run/secrets/locket/=@/templates/` routes a whole directory, `--secret db/db_pass={{ op://vault/db/pass }}` materializes an inline reference at a chosen path. See [docs/BINDINGS.md](./docs/BINDINGS.md) for the full grammar.
+1. Finally, bind your templates to outputs. A binding is `DEST=SOURCE` See [docs/BINDINGS.md](./docs/BINDINGS.md) for syntax.
 
 Your secrets will all be injected according to the provided configuration, and any dependant applications will have materialized secrets available.
 

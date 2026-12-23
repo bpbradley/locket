@@ -4,7 +4,7 @@
 use super::{Cli, Command, InjectConfig};
 use crate::binding::{Binding, EnvSecret, FileSecret, Source};
 use crate::error::LocketError;
-use crate::secrets::{SecretError, SecretFileManager};
+use crate::secrets::SecretError;
 use crate::testing::{EnvGuard, Fixture, MockProvider};
 use clap::{CommandFactory, Parser};
 use std::sync::Arc;
@@ -266,47 +266,6 @@ fn documented_toml_forms_parse_independently() {
     }
 }
 
-fn image_config(fx: &Fixture) -> String {
-    let toml = include_str!("../../docker/locket.toml")
-        .replace("@/templates/", "@{root}/templates/")
-        .replace("/dev/shm/locket/ready", "{root}/ready");
-    fx.write("image.toml", fx.expand(&toml))
-        .to_string_lossy()
-        .into_owned()
-}
-
-#[test]
-fn image_default_root_binding_is_appended_to_user_bindings() {
-    let fx = Fixture::new();
-    let image = image_config(&fx);
-
-    let alone = inject(&["--config", &image], &[]).unwrap();
-    assert_eq!(
-        alone.manager.secrets,
-        [fx.binding("@{root}/templates/")],
-        "the image routes its template directory by default"
-    );
-
-    let with_inline = inject(&["--config", &image, "--secret", "extra=inline"], &[]).unwrap();
-    assert_eq!(
-        with_inline.manager.secrets,
-        [fx.binding("@{root}/templates/"), fx.binding("extra=inline")]
-    );
-}
-
-#[test]
-fn image_default_conflicts_with_an_explicit_root_binding() {
-    let fx = Fixture::new();
-    let image = image_config(&fx);
-    let explicit_root = fx.expand("{root}/out/=@{root}/templates/");
-
-    let config = inject(&["--config", &image, "--secret", &explicit_root], &[]).unwrap();
-    assert_eq!(config.manager.secrets.len(), 2);
-
-    let manager = SecretFileManager::new(config.manager, Arc::new(MockProvider::default()));
-    assert!(matches!(manager, Err(SecretError::SourceConflict { .. })));
-}
-
 #[cfg(all(feature = "volume", target_os = "linux"))]
 #[test]
 fn volume_defaults_reject_destinations_outside_the_volume() {
@@ -384,6 +343,44 @@ async fn status_file_cannot_land_on_an_input_or_an_output() {
         std::fs::read_to_string(previous).unwrap(),
         "from an earlier run"
     );
+}
+
+#[tokio::test]
+async fn a_start_that_fails_is_not_ready_even_after_one_that_succeeded() {
+    let fx = Fixture::new();
+    let out = fx.expand("{root}/out");
+    let status = crate::health::StatusFile::new(fx.root().join("run/ready").as_path().into());
+    let status_path = status.to_string();
+    let start = |bindings: &[&str]| {
+        let flags = bindings.iter().flat_map(|binding| ["--secret", binding]);
+        let args: Vec<&str> = ["--out", &out, "--status-file", &status_path]
+            .into_iter()
+            .chain(flags)
+            .collect();
+        super::inject::run(inject(&args, &[]).unwrap())
+    };
+
+    // Two bindings for one file are rejected before anything is written.
+    status.mark_ready().unwrap();
+    assert!(matches!(
+        start(&["a=one", "a=two"]).await,
+        Err(LocketError::Secret(SecretError::Collision { .. }))
+    ));
+    assert!(!status.is_ready());
+
+    // Nothing to publish is a mistake, not an empty success.
+    status.mark_ready().unwrap();
+    assert!(matches!(
+        start(&[]).await,
+        Err(LocketError::Secret(SecretError::NoBindings))
+    ));
+    assert!(!status.is_ready());
+
+    // Valid bindings, but the provider cannot be started.
+    status.mark_ready().unwrap();
+    start(&["a={{ op://vault/item/field }}"]).await.unwrap_err();
+    assert!(!status.is_ready());
+    assert_eq!(fx.outputs(), crate::testing::tree([]));
 }
 
 #[cfg(feature = "exec")]
