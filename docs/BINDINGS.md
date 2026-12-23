@@ -36,7 +36,7 @@ Rules:
 1. A trailing `/` on the destination means a directory. If the source is a directory, the destination is always treated as a directory either way.
 2. Files and directories on disk must exist at startup. Relative destinations cannot contain `..` and always stay inside `$out`.
 3. An inline template cannot target a directory (there is no filename to use) and cannot omit its destination.
-4. Each file or directory on disk can only be bound once. Binding the same source path twice fails at startup. To write one secret to multiple files, use separate inline bindings.
+4. A file or directory on disk can be bound to more than one destination. It is read once, and every destination gets the same content.
 5. When bindings overlap, a binding for a specific file beats a directory binding, and a more specific directory source beats a parent directory.
 6. A destination can never overwrite a source. It cannot be a source file, sit inside a source directory, or contain one.
 

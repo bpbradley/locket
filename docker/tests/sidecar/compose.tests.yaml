@@ -154,13 +154,13 @@ services:
             - out-fanout-app:/run/secrets/locket/app
         environment:
             OP_CONNECT_HOST: $CONNECT_HOST
-            # Per-service isolation: db volume gets only db_pass, app volume
-            # gets db_pass plus a file-sourced secret. Newline-separated env
-            # form; |- strips the trailing newline.
+            # Per-service isolation: one template file feeds db_pass in both
+            # volumes, and only the app volume gets app_secret.
+            # Newline-separated env form; |- strips the trailing newline.
             LOCKET_SECRETS: |-
-                db/db_pass={{ op://Mordin/TestKey/private key?ssh-format=openssh }}
-                app/db_pass={{ op://Mordin/TestKey/private key?ssh-format=openssh }}
-                app/app_secret=@/templates/secret.txt
+                db/db_pass=@/templates/secret.txt
+                app/db_pass=@/templates/secret.txt
+                app/app_secret={{ op://Mordin/TestKey/private key?ssh-format=openssh }}
         command:
             - "--provider=op-connect"
             - "--log-level=debug"

@@ -211,23 +211,123 @@ async fn provider_outage_follows_the_failure_policy() {
 /// One template feeding two destinations, alongside its directory.
 #[tokio::test]
 async fn central_fixture() {
+    const BINDINGS: [&str; 3] = [
+        "@{root}/templates/",
+        "db/pass=@{root}/templates/pass",
+        "app/pass=@{root}/templates/pass",
+    ];
     let fx = Fixture::new();
     fx.template("pass", "{{ test:pass }}");
+    fx.template("other", "{{ test:user }}");
     let provider = provider();
 
-    let result = inject(
-        &fx,
-        &[
-            "@{root}/templates/",
-            "db/pass=@{root}/templates/pass",
-            "app/pass=@{root}/templates/pass",
-        ],
-        &provider,
-    )
-    .await;
+    inject(&fx, &BINDINGS, &provider).await.unwrap();
 
-    assert!(matches!(result, Err(SecretError::SourceConflict { .. })));
-    assert_eq!(provider.fetch_calls(), 0);
+    // The file bindings replace the directory binding for that file: there
+    // is no third copy at `pass`.
+    assert_eq!(
+        fx.outputs(),
+        tree([
+            ("db/pass", "hunter2"),
+            ("app/pass", "hunter2"),
+            ("other", "admin"),
+        ])
+    );
+    assert_eq!(provider.fetch_calls(), 2);
+
+    let contested = [&BINDINGS[..], &["db/pass=other"]].concat();
+    assert!(matches!(
+        SecretFileManager::new(fx.config(&contested), provider.clone()),
+        Err(SecretError::Collision { .. })
+    ));
+}
+
+#[tokio::test]
+async fn every_destination_of_a_source_follows_it() {
+    use crate::events::{EventHandler, FsEvent};
+    use crate::path::AbsolutePath;
+
+    let fx = Fixture::new();
+    let key = fx.write("store/v1", "{{ test:pass }}");
+    std::os::unix::fs::symlink(&key, fx.root().join("current")).unwrap();
+    let conf = fx.template("conf", "{{ test:user }}");
+    let provider = provider();
+    let mut manager = SecretFileManager::new(
+        fx.config(&[
+            // Two names for one file.
+            "key=@{root}/current",
+            "keys/=@{root}/store/v1",
+            "left/=@{root}/templates/",
+            "right/=@{root}/templates/",
+        ]),
+        provider.clone(),
+    )
+    .unwrap();
+
+    manager.inject_all().await.unwrap();
+    assert_eq!(
+        fx.outputs(),
+        tree([
+            ("key", "hunter2"),
+            ("keys/v1", "hunter2"),
+            ("left/conf", "admin"),
+            ("right/conf", "admin"),
+        ])
+    );
+    assert_eq!(provider.fetch_calls(), 2);
+
+    std::fs::write(&key, "{{ test:user }}").unwrap();
+    std::fs::remove_file(&conf).unwrap();
+    manager
+        .handle(vec![
+            FsEvent::Write(AbsolutePath::new(&key)),
+            FsEvent::Remove(AbsolutePath::new(&conf)),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(fx.outputs(), tree([("key", "admin"), ("keys/v1", "admin")]));
+    assert_eq!(provider.fetch_calls(), 3);
+}
+
+#[tokio::test]
+async fn a_destination_that_cannot_be_written_does_not_hold_back_the_others() {
+    use crate::events::{EventHandler, FsEvent};
+    use crate::path::AbsolutePath;
+
+    let fx = redirected("app");
+    let source = fx.root().join("templates/app/config");
+    let bindings = [
+        "app/config=@{root}/templates/app/config",
+        "plain=@{root}/templates/app/config",
+    ];
+    let provider = provider();
+    let mut manager = SecretFileManager::new(fx.config(&bindings), provider.clone()).unwrap();
+    let plain = || std::fs::read_to_string(fx.out().join("plain")).ok();
+    let outside = || Fixture::tree(&fx.root().join("outside"));
+
+    assert!(matches!(
+        manager.inject_all().await,
+        Err(SecretError::Write(_))
+    ));
+    assert_eq!(plain().as_deref(), Some("hunter2"));
+    assert_eq!(outside(), tree([("config", "original")]));
+    assert_eq!(provider.fetch_calls(), 1);
+
+    // The destination that failed still belongs to the source, so it is
+    // written with the next change once the way is clear.
+    std::fs::remove_file(fx.out().join("app")).unwrap();
+    std::fs::write(&source, "{{ test:user }}").unwrap();
+    manager
+        .handle(vec![FsEvent::Write(AbsolutePath::new(&source))])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fx.outputs(),
+        tree([("app/config", "admin"), ("plain", "admin")])
+    );
+    assert_eq!(outside(), tree([("config", "original")]));
 }
 
 #[tokio::test]
@@ -723,7 +823,7 @@ async fn passthrough_publishes_the_snapshot_that_failed_to_resolve() {
     let fx = Fixture::new();
     let source = fx.template("config", "user: {{ test:user }}");
     let config = fx
-        .config(&["@{root}/templates/config"])
+        .config(&["@{root}/templates/config", "copy=@{root}/templates/config"])
         .with_failure_policy(InjectFailurePolicy::Passthrough);
 
     SecretFileManager::new(config, Arc::new(RewritesThenFails(source)))
@@ -732,7 +832,13 @@ async fn passthrough_publishes_the_snapshot_that_failed_to_resolve() {
         .await
         .unwrap();
 
-    assert_eq!(fx.outputs(), tree([("config", "user: {{ test:user }}")]));
+    assert_eq!(
+        fx.outputs(),
+        tree([
+            ("config", "user: {{ test:user }}"),
+            ("copy", "user: {{ test:user }}"),
+        ])
+    );
 }
 
 #[tokio::test]

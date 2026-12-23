@@ -108,6 +108,7 @@ impl InjectionPlan {
 fn sources(routes: &Routes) -> Vec<AbsolutePath> {
     routes
         .sources()
+        .into_iter()
         .map(|source| source.clone().into())
         .collect()
 }

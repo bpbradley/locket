@@ -8,7 +8,7 @@ use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath, LookupError, Physic
 use crate::secrets::SecretError;
 use crate::source::{ResolvedFile, ResolvedSource};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -47,6 +47,7 @@ impl Destination {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) enum Origin {
     Inline(Arc<str>),
     File(CanonicalPath),
@@ -80,6 +81,11 @@ impl Route {
 
     pub(super) fn dest(&self) -> &Destination {
         &self.dest
+    }
+
+    /// Whether both routes publish the same content at the same place.
+    fn repeats(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.dest.place == other.dest.place
     }
 }
 
@@ -148,16 +154,19 @@ pub(super) struct Claim {
     pub(super) input: Input,
 }
 
+/// The distinct routes of a configuration, each under the position of the
+/// first binding that asked for it.
 #[derive(Debug)]
-pub(super) struct Routes(Vec<Route>);
+pub(super) struct Routes(BTreeMap<RouteId, Route>);
 
 impl Routes {
-    /// Looks up every disk source and settles every destination.
+    /// A binding that repeats an earlier one adds nothing, which can only be
+    /// told once both destinations are settled.
     pub(super) fn lower(secrets: &[FileSecret], out: &AbsolutePath) -> Result<Self, SecretError> {
         let root = || ConfinedPath::root_dir(out.clone());
-        let mut routes = Vec::with_capacity(secrets.len());
+        let mut routes: BTreeMap<RouteId, Route> = BTreeMap::new();
 
-        for secret in secrets {
+        for (position, secret) in secrets.iter().enumerate() {
             let (origin, dest) = match secret.binding() {
                 Binding::Bound {
                     dst,
@@ -189,54 +198,32 @@ impl Routes {
                     }
                 },
             };
-            routes.push(Route {
+            let route = Route {
                 origin,
                 dest: Destination::new(dest)?,
-            });
-        }
-
-        let routes = Self(routes);
-        routes.distinct_sources()?;
-        Ok(routes)
-    }
-
-    /// Rejects two bindings that read one path.
-    fn distinct_sources(&self) -> Result<(), SecretError> {
-        let mut seen: HashMap<&Path, &AbsolutePath> = HashMap::new();
-
-        for route in &self.0 {
-            let (Origin::File(source) | Origin::Tree(source)) = &route.origin else {
-                continue;
             };
-            let dest = route.dest.path.path();
-            if let Some(first) = seen.insert(source.as_path(), dest) {
-                return Err(SecretError::SourceConflict {
-                    src: source.to_path_buf(),
-                    first: first.to_path_buf(),
-                    second: dest.to_path_buf(),
-                });
+            if !routes.values().any(|earlier| route.repeats(earlier)) {
+                routes.insert(RouteId(position), route);
             }
         }
-        Ok(())
+        Ok(Self(routes))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Route> {
-        self.0.iter()
+        self.0.values()
     }
 
     fn identified(&self) -> impl Iterator<Item = (RouteId, &Route)> {
-        self.0
-            .iter()
-            .enumerate()
-            .map(|(index, route)| (RouteId(index), route))
+        self.0.iter().map(|(id, route)| (*id, route))
     }
 
-    /// The files and directories the routes read.
-    pub(super) fn sources(&self) -> impl Iterator<Item = &CanonicalPath> {
-        self.0.iter().filter_map(|route| match &route.origin {
-            Origin::File(source) | Origin::Tree(source) => Some(source),
-            Origin::Inline(_) => None,
-        })
+    pub(super) fn sources(&self) -> BTreeSet<&CanonicalPath> {
+        self.iter()
+            .filter_map(|route| match &route.origin {
+                Origin::File(source) | Origin::Tree(source) => Some(source),
+                Origin::Inline(_) => None,
+            })
+            .collect()
     }
 
     /// Where to look after `changed` was touched: the path itself when a
@@ -245,10 +232,11 @@ impl Routes {
     pub(super) fn affected_by(&self, changed: AbsolutePath) -> Vec<AbsolutePath> {
         let beneath: Vec<AbsolutePath> = self
             .sources()
+            .into_iter()
             .filter(|source| source.as_path() != changed.as_path() && source.starts_with(&changed))
             .map(|source| source.clone().into())
             .collect();
-        let read = self.0.iter().any(|route| match &route.origin {
+        let read = self.iter().any(|route| match &route.origin {
             Origin::File(source) => source.as_path() == changed.as_path(),
             Origin::Tree(source) => changed.starts_with(source),
             Origin::Inline(_) => false,
@@ -327,7 +315,7 @@ impl Routes {
     pub(super) fn keep(&self, route: RouteId) -> AbsolutePath {
         // Ids are only ever handed out by this collection, for its own
         // routes.
-        let route = &self.0[route.0];
+        let route = &self.0[&route];
         let dest = &route.dest;
         if matches!(route.origin, Origin::Tree(_)) {
             return dest.path.path().clone();
@@ -414,22 +402,43 @@ mod tests {
     }
 
     #[test]
-    fn one_source_cannot_feed_two_bindings() {
+    fn a_repeated_binding_counts_once_and_keeps_its_first_position() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("key.pem");
         std::fs::write(&file, "content").unwrap();
+        let link = tmp.path().join("link.pem");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let (file, link) = (file.display(), link.display());
 
         let secrets: Vec<FileSecret> = [
-            format!("auth_key=@{}", file.display()),
-            format!("@{}", file.display()),
+            "inline=text".to_string(),
+            format!("@{file}"),
+            "inline=text".to_string(),
+            // The same file at the same place, spelled two more ways.
+            format!("key.pem=@{file}"),
+            format!("/out/key.pem=@{link}"),
+            format!("elsewhere=@{file}"),
+            "elsewhere=text".to_string(),
         ]
         .iter()
         .map(|s| s.parse().unwrap())
         .collect();
 
-        assert!(matches!(
-            Routes::lower(&secrets, &AbsolutePath::new("/out")),
-            Err(SecretError::SourceConflict { .. })
-        ));
+        let routes = Routes::lower(&secrets, &AbsolutePath::new("/out")).unwrap();
+
+        let kept: Vec<(usize, &Path)> = routes
+            .identified()
+            .map(|(id, route)| (id.0, route.dest().place().as_path()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (0, "/out/inline"),
+                (1, "/out/key.pem"),
+                (5, "/out/elsewhere"),
+                (6, "/out/elsewhere"),
+            ]
+            .map(|(position, place)| (position, Path::new(place)))
+        );
     }
 }
