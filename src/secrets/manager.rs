@@ -3,7 +3,7 @@
 //! [`InjectionPlan`] validates a configuration. [`SecretFileManager`] keeps
 //! its outputs in line with its sources.
 
-use crate::events::{EventHandler, FsEvent, HandlerError};
+use crate::events::{Changes, EventHandler, HandlerError};
 use crate::path::{AbsolutePath, ConfinedPath};
 use crate::provider::SecretsProvider;
 use crate::secrets::SecretError;
@@ -196,17 +196,17 @@ impl EventHandler for SecretFileManager {
         self.sources()
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        let routes = self.registry.routes();
-        let changed: Vec<AbsolutePath> = events
-            .into_iter()
-            .flat_map(|event| match event {
-                FsEvent::Write(path) | FsEvent::Remove(path) => [Some(path), None],
-                FsEvent::Move { from, to } => [Some(from), Some(to)],
-            })
-            .flatten()
-            .flat_map(|path| routes.affected_by(path))
-            .collect();
+    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+        let changed: Vec<AbsolutePath> = if changes.everything() {
+            self.registry.renew();
+            self.sources()
+        } else {
+            let routes = self.registry.routes();
+            changes
+                .touched()
+                .flat_map(|path| routes.affected_by(path.clone()))
+                .collect()
+        };
 
         let surveys = tokio::task::spawn_blocking(move || {
             changed.into_iter().map(Survey::of).collect::<Vec<_>>()

@@ -2,9 +2,20 @@
 //! with a mock provider and a temporary template tree.
 
 use super::{InjectFailurePolicy, InjectionPlan, MemSize, SecretError, SecretFileManager};
+use crate::events::{Changes, EventHandler, FsEvent};
+use crate::path::AbsolutePath;
 use crate::provider::ProviderError;
 use crate::testing::{Fixture, MockProvider, tree};
+use std::path::Path;
 use std::sync::Arc;
+
+/// A batch that says to look at `paths`.
+fn touched<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Changes {
+    paths
+        .into_iter()
+        .map(|path| FsEvent::Changed(AbsolutePath::new(path)))
+        .collect()
+}
 
 fn provider() -> Arc<MockProvider> {
     Arc::new(MockProvider::new([
@@ -244,9 +255,6 @@ async fn central_fixture() {
 
 #[tokio::test]
 async fn every_destination_of_a_source_follows_it() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = Fixture::new();
     let key = fx.write("store/v1", "{{ test:pass }}");
     std::os::unix::fs::symlink(&key, fx.root().join("current")).unwrap();
@@ -278,13 +286,7 @@ async fn every_destination_of_a_source_follows_it() {
 
     std::fs::write(&key, "{{ test:user }}").unwrap();
     std::fs::remove_file(&conf).unwrap();
-    manager
-        .handle(vec![
-            FsEvent::Write(AbsolutePath::new(&key)),
-            FsEvent::Remove(AbsolutePath::new(&conf)),
-        ])
-        .await
-        .unwrap();
+    manager.handle(&touched([&key, &conf])).await.unwrap();
 
     assert_eq!(fx.outputs(), tree([("key", "admin"), ("keys/v1", "admin")]));
     assert_eq!(provider.fetch_calls(), 3);
@@ -292,9 +294,6 @@ async fn every_destination_of_a_source_follows_it() {
 
 #[tokio::test]
 async fn a_destination_that_cannot_be_written_does_not_hold_back_the_others() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = redirected("app");
     let source = fx.root().join("templates/app/config");
     let bindings = [
@@ -318,10 +317,7 @@ async fn a_destination_that_cannot_be_written_does_not_hold_back_the_others() {
     // written with the next change once the way is clear.
     std::fs::remove_file(fx.out().join("app")).unwrap();
     std::fs::write(&source, "{{ test:user }}").unwrap();
-    manager
-        .handle(vec![FsEvent::Write(AbsolutePath::new(&source))])
-        .await
-        .unwrap();
+    manager.handle(&touched([&source])).await.unwrap();
 
     assert_eq!(
         fx.outputs(),
@@ -609,9 +605,6 @@ async fn a_link_at_the_destination_is_replaced_and_a_linked_root_is_followed() {
 
 #[tokio::test]
 async fn removal_and_moves_stay_inside_the_output_root_and_prune_only_their_own_directories() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = Fixture::new();
     let config_tpl = fx.template("app/config", "{{ test:pass }}");
     let deep = fx.template("app/sub/deep/file", "deep");
@@ -638,10 +631,7 @@ async fn removal_and_moves_stay_inside_the_output_root_and_prune_only_their_own_
     // Directories left empty are pruned up to the destination of the
     // binding, which stays even when it is empty.
     std::fs::remove_file(&deep).unwrap();
-    manager
-        .handle(vec![FsEvent::Remove(AbsolutePath::new(&deep))])
-        .await
-        .unwrap();
+    manager.handle(&touched([&deep])).await.unwrap();
     assert!(!fx.out().join("app/sub").exists());
 
     // The destination directory is swapped for a link that leads outside.
@@ -651,17 +641,14 @@ async fn removal_and_moves_stay_inside_the_output_root_and_prune_only_their_own_
     let moved = fx.root().join("templates/app/renamed");
     std::fs::rename(&config_tpl, &moved).unwrap();
     manager
-        .handle(vec![FsEvent::Move {
+        .handle(&Changes::from_iter([FsEvent::Moved {
             from: AbsolutePath::new(&config_tpl),
             to: AbsolutePath::new(&moved),
-        }])
+        }]))
         .await
         .unwrap();
     std::fs::remove_file(&moved).unwrap();
-    manager
-        .handle(vec![FsEvent::Remove(AbsolutePath::new(&moved))])
-        .await
-        .unwrap();
+    manager.handle(&touched([&moved])).await.unwrap();
 
     assert_eq!(
         Fixture::tree(&fx.root().join("outside")),
@@ -699,9 +686,6 @@ async fn a_configured_link_is_read_through_the_target_chosen_when_the_plan_was_b
 
 #[tokio::test]
 async fn links_inside_a_source_directory_are_never_published() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = Fixture::new();
     let real = fx.template("app/real", "real");
     fx.write("outside/secret", "outside");
@@ -715,20 +699,15 @@ async fn links_inside_a_source_directory_are_never_published() {
     manager.inject_all().await.unwrap();
     assert_eq!(fx.outputs(), published);
 
-    let changed = ["file-link", "dir-link"]
-        .map(|link| FsEvent::Write(AbsolutePath::new(app.join(link))))
-        .to_vec();
-    manager.handle(changed).await.unwrap();
+    let links = ["file-link", "dir-link"].map(|link| app.join(link));
+    manager.handle(&touched(&links)).await.unwrap();
     assert_eq!(fx.outputs(), published);
 
     // A directory above a tracked file that turns into a link is refused
     // too.
     let inner = fx.template("app/sub/inner", "inner");
     fx.write("outside/inner", "outside");
-    manager
-        .handle(vec![FsEvent::Write(AbsolutePath::new(&inner))])
-        .await
-        .unwrap();
+    manager.handle(&touched([&inner])).await.unwrap();
     let published = tree([("app/real", "real"), ("app/sub/inner", "inner")]);
     std::fs::rename(app.join("sub"), app.join("moved")).unwrap();
     std::os::unix::fs::symlink(fx.root().join("outside"), app.join("sub")).unwrap();
@@ -752,9 +731,6 @@ async fn links_inside_a_source_directory_are_never_published() {
 
 #[tokio::test]
 async fn a_file_and_a_directory_never_meet_at_one_place() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = Fixture::new();
     fx.template("tree/kept", "kept");
     let pinned = fx.template("pinned", "pinned");
@@ -771,13 +747,7 @@ async fn a_file_and_a_directory_never_meet_at_one_place() {
     // The directory a removed file leaves empty makes way for a file.
     std::fs::remove_file(&pinned).unwrap();
     let common = fx.template("tree/common", "common");
-    manager
-        .handle(vec![
-            FsEvent::Remove(AbsolutePath::new(&pinned)),
-            FsEvent::Write(AbsolutePath::new(&common)),
-        ])
-        .await
-        .unwrap();
+    manager.handle(&touched([&pinned, &common])).await.unwrap();
     assert_eq!(
         fx.outputs(),
         tree([("general/common", "common"), ("general/kept", "kept")])
@@ -843,9 +813,6 @@ async fn passthrough_publishes_the_snapshot_that_failed_to_resolve() {
 
 #[tokio::test]
 async fn a_destination_stays_with_its_owner_until_one_claim_is_left() {
-    use crate::events::{EventHandler, FsEvent};
-    use crate::path::AbsolutePath;
-
     let fx = Fixture::new();
     let first = fx.template("a/name", "first");
     std::fs::create_dir(fx.root().join("templates/b")).unwrap();
@@ -857,16 +824,77 @@ async fn a_destination_stays_with_its_owner_until_one_claim_is_left() {
     manager.inject_all().await.unwrap();
 
     let second = fx.template("b/name", "second");
-    manager
-        .handle(vec![FsEvent::Write(AbsolutePath::new(&second))])
-        .await
-        .unwrap();
+    manager.handle(&touched([&second])).await.unwrap();
     assert_eq!(fx.outputs(), tree([("x/name", "first")]));
 
     std::fs::remove_file(&first).unwrap();
+    manager.handle(&touched([&first])).await.unwrap();
+    assert_eq!(fx.outputs(), tree([("x/name", "second")]));
+}
+
+#[tokio::test]
+async fn what_a_quiet_period_undid_is_still_looked_at() {
+    let fx = Fixture::new();
+    let first = fx.template("app/first", "{{ test:user }}");
+    let second = fx.template("app/second", "{{ test:pass }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["app/=@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+    assert_eq!(
+        fx.outputs(),
+        tree([("app/first", "admin"), ("app/second", "hunter2")])
+    );
+    let changed = |path: &Path| FsEvent::Changed(AbsolutePath::new(path));
+
+    std::fs::write(&first, "rewritten").unwrap();
+    std::fs::remove_file(&first).unwrap();
     manager
-        .handle(vec![FsEvent::Remove(AbsolutePath::new(&first))])
+        .handle(&Changes::from_iter([changed(&first), changed(&first)]))
         .await
         .unwrap();
-    assert_eq!(fx.outputs(), tree([("x/name", "second")]));
+    assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
+
+    let renamed = fx.root().join("templates/app/renamed");
+    std::fs::rename(&second, &renamed).unwrap();
+    std::fs::remove_file(&renamed).unwrap();
+    let moved = FsEvent::Moved {
+        from: AbsolutePath::new(&second),
+        to: AbsolutePath::new(&renamed),
+    };
+    manager
+        .handle(&Changes::from_iter([moved, changed(&renamed)]))
+        .await
+        .unwrap();
+    assert!(fx.outputs().is_empty());
+}
+
+#[tokio::test]
+async fn lost_events_are_made_up_for_by_looking_at_every_source() {
+    let fx = Fixture::new();
+    let edited = fx.template("app/edited", "{{ test:user }}");
+    let removed = fx.template("app/removed", "plain");
+    fx.template("key", "{{ test:user }}");
+    let mut manager = SecretFileManager::new(
+        fx.config(&["app/=@{root}/templates/app/", "@{root}/templates/key"]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    std::fs::write(&edited, "{{ test:pass }}").unwrap();
+    std::fs::remove_file(&removed).unwrap();
+    fx.template("app/added", "added");
+    manager
+        .handle(&Changes::from_iter([FsEvent::Overflow]))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fx.outputs(),
+        tree([
+            ("app/added", "added"),
+            ("app/edited", "hunter2"),
+            ("key", "admin")
+        ])
+    );
 }

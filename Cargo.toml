@@ -119,7 +119,6 @@ thiserror.workspace = true
 walkdir.workspace = true
 secrecy.workspace = true
 sysexits.workspace = true
-indexmap.workspace = true
 async-trait.workspace = true
 humantime.workspace = true
 tokio.workspace = true

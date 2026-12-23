@@ -1861,7 +1861,6 @@ dependencies = [
  "humantime",
  "hyper",
  "hyper-util",
- "indexmap 2.14.0",
  "locket_derive",
  "nix",
  "notify",

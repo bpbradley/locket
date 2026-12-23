@@ -2,7 +2,7 @@
 //!
 //! This module providers a generic filesystem watcher, which can be used in various contexts.
 //! It handles the complexity of "debouncing" (waiting for a quiet period)
-//! and "coalescing" (merging multiple rapid events, like Create+Modify)
+//! and "coalescing" (collecting everything a burst of events touched)
 //! to prevent the secret manager from thrashing or performing redundant updates.
 //! Implementers provide a `EventHandler` trait to specify which paths to watch
 //! and how to handle the resulting events.
@@ -185,11 +185,12 @@ impl<H: EventHandler> FsWatcher<H> {
 
     /// Ingest a filesystem event into the registry, returning true if it was relevant
     fn ingest_event(&mut self, event: Event) -> bool {
-        if let Some(fs_ev) = Self::map_fs_event(&event) {
-            self.events.register(fs_ev);
-            return true;
+        let reports = fs_events(&event);
+        let relevant = !reports.is_empty();
+        for report in reports {
+            self.events.register(report);
         }
-        false
+        relevant
     }
 
     /// Flush the registered events to the handler for processing
@@ -198,39 +199,48 @@ impl<H: EventHandler> FsWatcher<H> {
             return Ok(());
         }
 
-        let events: Vec<_> = self.events.drain().collect();
-        debug!(count = events.len(), "processing batched fs events");
+        let changes = self.events.drain();
+        debug!(
+            count = changes.touched().count(),
+            everything = changes.everything(),
+            "processing batched fs events"
+        );
 
-        self.handler.handle(events).await?;
+        self.handler.handle(&changes).await?;
         Ok(())
     }
+}
 
-    /// Map a notify Event to an FsEvent, if relevant
-    fn map_fs_event(event: &Event) -> Option<FsEvent> {
-        match &event.kind {
-            EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_)) => {
-                event.paths.first().map(|src| FsEvent::Write(src.into()))
-            }
-            EventKind::Remove(_) => event.paths.first().map(|src| FsEvent::Remove(src.into())),
-            EventKind::Modify(ModifyKind::Name(mode)) => match mode {
-                RenameMode::Both => {
-                    if let [from, to, ..] = &event.paths[..] {
-                        Some(FsEvent::Move {
-                            from: from.into(),
-                            to: to.into(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                // Renamed to an unknown location == Remove(X)
-                RenameMode::From => event.paths.first().map(|src| FsEvent::Remove(src.into())),
-                // Renamed from an unknown location == Write(X)
-                RenameMode::To => event.paths.first().map(|src| FsEvent::Write(src.into())),
-                _ => None,
-            },
-            _ => None,
-        }
+/// Translates one report of the monitor. Reports about metadata and access
+/// say nothing about content and are dropped.
+fn fs_events(event: &Event) -> Vec<FsEvent> {
+    if event.need_rescan() {
+        return vec![FsEvent::Overflow];
+    }
+
+    let changed = || {
+        event
+            .paths
+            .iter()
+            .map(|p| FsEvent::Changed(p.into()))
+            .collect()
+    };
+    match &event.kind {
+        EventKind::Any
+        | EventKind::Create(_)
+        | EventKind::Remove(_)
+        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_)) => changed(),
+        EventKind::Modify(ModifyKind::Name(mode)) => match (mode, &event.paths[..]) {
+            (RenameMode::Both, [from, to, ..]) => vec![FsEvent::Moved {
+                from: from.into(),
+                to: to.into(),
+            }],
+            (RenameMode::From, [path, ..]) => vec![FsEvent::Departed(path.into())],
+            (RenameMode::To, [path, ..]) => vec![FsEvent::Arrived(path.into())],
+            // Not every monitor can tell which end of a rename it saw.
+            _ => changed(),
+        },
+        _ => Vec::new(),
     }
 }
 
@@ -287,5 +297,62 @@ impl From<DebounceDuration> for Duration {
 impl Default for DebounceDuration {
     fn default() -> Self {
         DebounceDuration(Duration::from_millis(500))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::AbsolutePath;
+    use notify::event::{CreateKind, Flag, MetadataKind};
+
+    fn report(kind: EventKind, paths: &[&str]) -> Event {
+        paths
+            .iter()
+            .fold(Event::new(kind), |event, path| event.add_path(path.into()))
+    }
+
+    fn rename(mode: RenameMode, paths: &[&str]) -> Event {
+        report(EventKind::Modify(ModifyKind::Name(mode)), paths)
+    }
+
+    #[test]
+    fn reports_are_translated_without_guessing() {
+        let path = AbsolutePath::new;
+
+        assert_eq!(
+            fs_events(&report(EventKind::Create(CreateKind::File), &["/a"])),
+            [FsEvent::Changed(path("/a"))]
+        );
+        assert_eq!(
+            fs_events(&rename(RenameMode::From, &["/a"])),
+            [FsEvent::Departed(path("/a"))]
+        );
+        assert_eq!(
+            fs_events(&rename(RenameMode::To, &["/b"])),
+            [FsEvent::Arrived(path("/b"))]
+        );
+        assert_eq!(
+            fs_events(&rename(RenameMode::Both, &["/a", "/b"])),
+            [FsEvent::Moved {
+                from: path("/a"),
+                to: path("/b"),
+            }]
+        );
+        assert_eq!(
+            fs_events(&rename(RenameMode::Any, &["/a"])),
+            [FsEvent::Changed(path("/a"))]
+        );
+        assert_eq!(
+            fs_events(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            [FsEvent::Overflow]
+        );
+        assert_eq!(
+            fs_events(&report(
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
+                &["/a"]
+            )),
+            []
+        );
     }
 }

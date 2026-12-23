@@ -14,7 +14,7 @@ use crate::{env::EnvError, process::ProcessError};
 use crate::{provider::ProviderError, secrets::SecretError};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use indexmap::IndexMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitStatus;
 use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
@@ -78,10 +78,7 @@ pub trait EventHandler: Send + Sync {
     /// The handler must guarantee that these resources are valid targets for monitoring.
     fn paths(&self) -> Vec<AbsolutePath>;
 
-    /// Reacts to a batch of events.
-    ///
-    /// This is the core logic of the reactor. It receives a stable, coalesced list
-    /// of changes which must be processed.
+    /// Reacts to what one quiet period left behind.
     ///
     /// # Errors
     /// * **Ok(()):** The event was handled (successfully or not), and the reactor
@@ -89,7 +86,7 @@ pub trait EventHandler: Send + Sync {
     ///   should be logged internally and return `Ok`.
     /// * **Err(HandlerError):** The reactor has encountered a fatal, unrecoverable
     ///   state. The event loop should terminate.
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError>;
+    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError>;
 
     /// A future that resolves when the event loop should exit.
     ///
@@ -129,8 +126,8 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
         self.inner.paths()
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        self.inner.handle(events).await
+    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+        self.inner.handle(changes).await
     }
 
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
@@ -153,150 +150,155 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
     }
 }
 
-/// Represents an actionable change in the monitored environment.
-///
-/// Currently focused on filesystem changes, as this is the only relevant event source.
-/// It is broadly a unit of work for the event loop.
+/// One report from the filesystem monitor.
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq, Clone)]
 pub enum FsEvent {
-    /// A resource has been modified or created and is ready for processing.
-    Write(AbsolutePath),
-    /// A resource has been removed.
-    Remove(AbsolutePath),
-    /// A resource has changed location.
-    Move {
+    /// Something appeared, changed or went away at this path.
+    Changed(AbsolutePath),
+    /// The path was renamed away. Where to is not known.
+    Departed(AbsolutePath),
+    /// Something was renamed to this path. From where is not known.
+    Arrived(AbsolutePath),
+    /// A rename with both ends known.
+    Moved {
         from: AbsolutePath,
         to: AbsolutePath,
     },
+    /// Reports were lost, so anything may have changed.
+    Overflow,
 }
 
-impl FsEvent {
-    /// Checks if any path involved in this event satisfies the given predicate.
+/// What one quiet period left behind. It says where to look, never what
+/// is there now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    touched: BTreeSet<AbsolutePath>,
+    moves: BTreeMap<AbsolutePath, AbsolutePath>,
+    everything: bool,
+}
+
+impl Changes {
+    /// Every path a report named, both ends of every rename included.
+    pub fn touched(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.touched.iter()
+    }
+
+    /// The renames, as `(from, to)`, that were the only thing to happen at
+    /// either end. A rename of a directory says nothing about changes
+    /// beneath it. Those are in [`Changes::touched`].
+    pub fn moves(&self) -> impl Iterator<Item = (&AbsolutePath, &AbsolutePath)> {
+        self.moves.iter()
+    }
+
+    /// Reports were lost. The touched paths are incomplete and no rename
+    /// can be trusted.
+    pub fn everything(&self) -> bool {
+        self.everything
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.everything && self.touched.is_empty()
+    }
+
+    /// Whether anything may have happened at a path that satisfies `check`.
     pub fn affects(&self, check: impl Fn(&AbsolutePath) -> bool) -> bool {
-        match self {
-            Self::Write(p) | Self::Remove(p) => check(p),
-            Self::Move { from, to } => check(from) || check(to),
-        }
+        self.everything || self.touched.iter().any(check)
     }
 }
 
-/// Registry to collect and coalesce filesystem events.
-///
-/// It ensures that if a file is written, moved, and then deleted within the
-/// processing window, the handler sees only the relevant outcome.
+impl FromIterator<FsEvent> for Changes {
+    fn from_iter<I: IntoIterator<Item = FsEvent>>(events: I) -> Self {
+        let mut registry = FsEventRegistry::new();
+        events
+            .into_iter()
+            .for_each(|event| registry.register(event));
+        registry.drain()
+    }
+}
+
+/// What the reports of one quiet period said about a single path.
+#[derive(Debug, Default)]
+struct Trace {
+    changed: bool,
+    departures: u32,
+    arrivals: u32,
+    moved_from: u32,
+    moved_to: u32,
+}
+
+/// Collects the reports of one quiet period into [`Changes`].
+#[derive(Debug, Default)]
 pub struct FsEventRegistry {
-    map: IndexMap<AbsolutePath, FsEvent>,
+    traces: BTreeMap<AbsolutePath, Trace>,
+    moves: Vec<(AbsolutePath, AbsolutePath)>,
+    overflowed: bool,
 }
 
 impl FsEventRegistry {
     pub fn new() -> Self {
-        Self {
-            map: IndexMap::new(),
-        }
+        Self::default()
     }
 
-    /// Update the registry with a new event
     pub fn register(&mut self, event: FsEvent) {
         match event {
-            FsEvent::Write(ref path) => {
-                self.update(path.clone(), event);
+            FsEvent::Changed(path) => self.trace(path).changed = true,
+            FsEvent::Departed(path) => self.trace(path).departures += 1,
+            FsEvent::Arrived(path) => self.trace(path).arrivals += 1,
+            FsEvent::Moved { from, to } => {
+                self.trace(from.clone()).moved_from += 1;
+                self.trace(to.clone()).moved_to += 1;
+                self.moves.push((from, to));
             }
-            FsEvent::Remove(ref path) => {
-                self.update(path.clone(), event);
-            }
-            FsEvent::Move { ref from, ref to } => {
-                self.handle_move(from.clone(), to.clone());
-            }
+            FsEvent::Overflow => self.overflowed = true,
         }
     }
 
-    /// Handle a move event by resolving it against existing events in the registry
-    /// to produce the correct resultant event. This handler attempts to logically resolve the eventual
-    /// state of the file after a move, considering prior writes or moves.
-    fn handle_move(&mut self, from: AbsolutePath, to: AbsolutePath) {
-        // Resolve what the event for 'to' should be, based on the state of 'from'.
-        let event = match self.map.get(&from) {
-            // Write(A) -> Move(A->B) === Write(B).
-            Some(FsEvent::Write(_)) => FsEvent::Write(to.clone()),
+    fn trace(&mut self, path: AbsolutePath) -> &mut Trace {
+        self.traces.entry(path).or_default()
+    }
 
-            // Move(Origin->A) -> Move(A->B) === Move(Origin->B).
-            Some(FsEvent::Move { from: origin, .. }) => FsEvent::Move {
-                from: origin.clone(),
-                to: to.clone(),
-            },
-            // Just move
-            _ => FsEvent::Move {
-                from: from.clone(),
-                to: to.clone(),
-            },
+    /// A rename can be trusted when it is all that happened at both of its
+    /// ends. Some monitors announce each end on its own before the pair,
+    /// so one departure matched by one arrival belongs to the rename.
+    fn unambiguous(&self, from: &AbsolutePath, to: &AbsolutePath) -> bool {
+        let (Some(left), Some(reached)) = (self.traces.get(from), self.traces.get(to)) else {
+            return false;
         };
-
-        // Clean up the old path (it no longer exists at that location)
-        self.map.shift_remove(&from);
-
-        // Register the new event at the new location
-        self.update(to, event);
+        !left.changed
+            && !reached.changed
+            && (left.moved_from, left.moved_to) == (1, 0)
+            && (reached.moved_from, reached.moved_to) == (0, 1)
+            && (left.arrivals, reached.departures) == (0, 0)
+            && left.departures == reached.arrivals
+            && left.departures <= 1
     }
 
-    /// Update the registry with a new event for a given path, applying coalescing logic
-    /// to avoid redundant or conflicting events.
-    fn update(&mut self, path: AbsolutePath, new_event: FsEvent) {
-        // Often when a file is moved, the source is redundantly removed as well.
-        // Ignore such Remove events if the file has already been moved.
-        if let FsEvent::Remove(_) = &new_event
-            && !self.map.contains_key(&path)
-        {
-            let is_move_source = self
-                .map
-                .values()
-                .any(|e| matches!(e, FsEvent::Move { from, .. } if from == &path));
-
-            if is_move_source {
-                debug!(
-                    ?path,
-                    "FsEventRegistry: ignoring redundant Remove event for moved source"
-                );
-                return;
-            }
+    /// Hands over everything collected and starts the next period empty.
+    pub fn drain(&mut self) -> Changes {
+        let collected = std::mem::take(self);
+        if collected.overflowed {
+            return Changes {
+                everything: true,
+                ..Changes::default()
+            };
         }
 
-        match (self.map.get(&path), &new_event) {
-            //  Write -> Remove === Ignore
-            (Some(FsEvent::Write(_)), FsEvent::Remove(_)) => {
-                self.map.shift_remove(&path);
-            }
-
-            // Move -> Remove === Remove(Origin).
-            (Some(FsEvent::Move { .. }), FsEvent::Remove(_)) => {
-                self.map.insert(path, new_event);
-            }
-
-            // Remove -> Write === Write.
-            (Some(FsEvent::Remove(_)), FsEvent::Write(_)) => {
-                self.map.insert(path, new_event);
-            }
-
-            // Default: The new event overwrites the old state.
-            _ => {
-                self.map.insert(path, new_event);
-            }
+        let moves = collected
+            .moves
+            .iter()
+            .filter(|(from, to)| collected.unambiguous(from, to))
+            .cloned()
+            .collect();
+        Changes {
+            touched: collected.traces.into_keys().collect(),
+            moves,
+            everything: false,
         }
     }
 
-    /// Drain all registered events for processing
-    pub fn drain(&mut self) -> impl Iterator<Item = FsEvent> + '_ {
-        self.map.drain(..).map(|(_, event)| event)
-    }
-
-    /// Returns true if no events are pending flush
+    /// Returns true if nothing is waiting to be handed over.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-}
-
-impl Default for FsEventRegistry {
-    fn default() -> Self {
-        Self::new()
+        !self.overflowed && self.traces.is_empty()
     }
 }
 
@@ -338,5 +340,111 @@ pub async fn wait_for_signal(interactive: bool) {
             _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
             _ = sigquit.recv() => info!("Received SIGQUIT, shutting down..."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(raw: &str) -> AbsolutePath {
+        AbsolutePath::new(raw)
+    }
+
+    fn changed(raw: &str) -> FsEvent {
+        FsEvent::Changed(path(raw))
+    }
+
+    fn moved(from: &str, to: &str) -> FsEvent {
+        FsEvent::Moved {
+            from: path(from),
+            to: path(to),
+        }
+    }
+
+    fn touched(changes: &Changes) -> Vec<AbsolutePath> {
+        changes.touched().cloned().collect()
+    }
+
+    fn moves(changes: &Changes) -> Vec<(AbsolutePath, AbsolutePath)> {
+        changes
+            .moves()
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_path_stays_touched_whatever_happened_to_it_later() {
+        let written_then_removed = Changes::from_iter([changed("/a"), changed("/a")]);
+        assert_eq!(touched(&written_then_removed), [path("/a")]);
+
+        let moved_then_removed = Changes::from_iter([moved("/a", "/b"), changed("/b")]);
+        assert_eq!(touched(&moved_then_removed), [path("/a"), path("/b")]);
+        assert_eq!(moves(&moved_then_removed), []);
+    }
+
+    #[test]
+    fn a_rename_is_trusted_only_when_nothing_else_happened_at_its_ends() {
+        let departed = |raw| FsEvent::Departed(path(raw));
+        let arrived = |raw| FsEvent::Arrived(path(raw));
+        let a_to_b = (path("/a"), path("/b"));
+
+        let trusted: [(&str, Vec<FsEvent>, Vec<_>); 4] = [
+            ("alone", vec![moved("/a", "/b")], vec![a_to_b.clone()]),
+            (
+                "each end announced first",
+                vec![departed("/a"), arrived("/b"), moved("/a", "/b")],
+                vec![a_to_b.clone()],
+            ),
+            (
+                "beside another rename",
+                vec![moved("/a", "/b"), moved("/c", "/d")],
+                vec![a_to_b.clone(), (path("/c"), path("/d"))],
+            ),
+            (
+                "of a directory with a change beneath it",
+                vec![moved("/a", "/b"), changed("/b/file")],
+                vec![a_to_b],
+            ),
+        ];
+        for (case, events, expected) in trusted {
+            assert_eq!(moves(&Changes::from_iter(events)), expected, "{case}");
+        }
+
+        let doubtful = [
+            ("written before", vec![changed("/a"), moved("/a", "/b")]),
+            ("written after", vec![moved("/a", "/b"), changed("/b")]),
+            ("chained", vec![moved("/a", "/b"), moved("/b", "/c")]),
+            (
+                "swapped",
+                vec![moved("/a", "/t"), moved("/b", "/a"), moved("/t", "/b")],
+            ),
+            (
+                "renamed away again",
+                vec![moved("/a", "/b"), departed("/b")],
+            ),
+            (
+                "replaced from outside",
+                vec![moved("/a", "/b"), arrived("/b")],
+            ),
+        ];
+        for (case, events) in doubtful {
+            assert_eq!(moves(&Changes::from_iter(events)), [], "{case}");
+        }
+    }
+
+    #[test]
+    fn lost_reports_leave_nothing_to_rely_on() {
+        let mut registry = FsEventRegistry::new();
+        for event in [changed("/a"), moved("/b", "/c"), FsEvent::Overflow] {
+            registry.register(event);
+        }
+
+        let changes = registry.drain();
+
+        assert!(changes.everything());
+        assert!(changes.affects(|_| false));
+        assert_eq!(moves(&changes), []);
+        assert!(registry.is_empty());
     }
 }

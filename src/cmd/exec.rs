@@ -3,7 +3,7 @@ use crate::{
     binding::EnvSecret,
     env::{EnvManager, EnvPlan},
     error::LocketError,
-    events::{EventHandler, FsEvent, HandlerError},
+    events::{Changes, EventHandler, HandlerError},
     path::AbsolutePath,
     process::ProcessManager,
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
@@ -100,20 +100,12 @@ impl EventHandler for ExecOrchestrator {
         p
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        let proc_events: Vec<FsEvent> = events
-            .iter()
-            .filter(|e| e.affects(|p| self.process_paths.contains(p)))
-            .cloned()
-            .collect();
+    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+        // SecretFileManager only looks at the paths it reads.
+        self.files.handle(changes).await?;
 
-        // SecretFileManager will ignore paths it does not manage.
-        // so it's best to just pass all events
-        self.files.handle(events).await?;
-
-        // Handle Process Restarts
-        if !proc_events.is_empty() {
-            self.process.handle(proc_events).await?;
+        if changes.affects(|path| self.process_paths.contains(path)) {
+            self.process.handle(changes).await?;
         }
 
         Ok(())

@@ -8,7 +8,7 @@
 use crate::{
     binding::EnvKey,
     env::{EnvError, EnvManager},
-    events::{EventHandler, FsEvent, HandlerError, wait_for_signal},
+    events::{Changes, EventHandler, HandlerError, wait_for_signal},
     path::AbsolutePath,
 };
 use async_trait::async_trait;
@@ -458,8 +458,8 @@ impl EventHandler for ProcessManager {
         self.env.files()
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        if events.is_empty() {
+    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+        if changes.is_empty() {
             return Ok(());
         }
         match self.env.reload().await {
@@ -467,10 +467,7 @@ impl EventHandler for ProcessManager {
                 let new_hash = Self::hash_env(&resolved);
                 if new_hash != self.env_hash {
                     self.env_hash = new_hash;
-                    tracing::info!(
-                        "Environment changed ({} events), restarting process...",
-                        events.len()
-                    );
+                    tracing::info!("Environment changed, restarting process...");
 
                     if let Err(e) = self.restart(&resolved).await {
                         error!("Failed to restart process: {}", e);
@@ -525,6 +522,7 @@ impl EventHandler for ProcessManager {
 mod tests {
     use super::*;
     use crate::env::EnvPlan;
+    use crate::events::FsEvent;
     use crate::testing::{Fixture, MockProvider};
     use std::path::Path;
 
@@ -551,15 +549,15 @@ mod tests {
         let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
         let cmd = ShellCommand::new("sh".into(), vec!["-c".into(), record_start]);
         let mut process = ProcessManager::new(env, cmd, false, Duration::from_secs(5));
-        let changed = || vec![FsEvent::Write(AbsolutePath::new(&env_file))];
+        let changed = Changes::from_iter([FsEvent::Changed(AbsolutePath::new(&env_file))]);
 
         process.start().await.unwrap();
         wait_for_content(&starts, "1\n").await;
 
         std::fs::write(&env_file, "# rewritten, same variables\nFOO=1\n").unwrap();
-        process.handle(changed()).await.unwrap();
+        process.handle(&changed).await.unwrap();
         std::fs::write(&env_file, "FOO=2\n").unwrap();
-        process.handle(changed()).await.unwrap();
+        process.handle(&changed).await.unwrap();
 
         // A restart for the unchanged rewrite would have recorded "1" twice.
         wait_for_content(&starts, "1\n2\n").await;
