@@ -121,7 +121,7 @@ env-overrides = []
 # Secret bindings in the form `[DEST=]SOURCE`
 #
 # TOML syntax supports string list, table, or structured forms:
-# List form (CLI grammar):
+# List form (CLI syntax):
 # secrets = ["db_password={{..}}", "app/=@/templates/app/"]
 #
 # Table form:
