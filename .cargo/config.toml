@@ -2,3 +2,15 @@
 xtask = "run --package xtask --"
 locket-inject = "run -- inject --config locket.dev.toml"
 locket-exec = "run -- exec --config locket.dev.toml"
+
+inject-op = "locket-inject --config locket.op.dev.toml"
+inject-connect = "locket-inject --config locket.connect.dev.toml"
+inject-bws = "locket-inject --config locket.bws.dev.toml"
+inject-infisical = "locket-inject --config locket.infisical.dev.toml"
+inject-bao = "locket-inject --config locket.bao.dev.toml"
+
+exec-op = "locket-exec --config locket.op.dev.toml"
+exec-connect = "locket-exec --config locket.connect.dev.toml"
+exec-bws = "locket-exec --config locket.bws.dev.toml"
+exec-infisical = "locket-exec --config locket.infisical.dev.toml"
+exec-bao = "locket-exec --config locket.bao.dev.toml"

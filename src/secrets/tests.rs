@@ -390,7 +390,7 @@ async fn an_unreadable_source_is_never_published() {
             let mut config = fx.config(&[&format!("@{{root}}/templates/{name}")]);
             config.inject_failure_policy = policy;
             config.max_file_size = MemSize::new(32);
-            let manager = SecretFileManager::new(config, provider.clone()).unwrap();
+            let mut manager = SecretFileManager::new(config, provider.clone()).unwrap();
             if vanishes {
                 std::fs::remove_file(&source).unwrap();
             }
@@ -584,7 +584,7 @@ async fn a_configured_link_is_read_through_the_target_chosen_when_the_plan_was_b
         fx.write("v2", "two");
         let link = fx.root().join("current");
         std::os::unix::fs::symlink(fx.root().join("v1"), &link).unwrap();
-        let planned = SecretFileManager::new(fx.config(&[binding]), provider()).unwrap();
+        let mut planned = SecretFileManager::new(fx.config(&[binding]), provider()).unwrap();
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(fx.root().join("v2"), &link).unwrap();
@@ -648,4 +648,119 @@ async fn links_inside_a_source_directory_are_never_published() {
         Err(SecretError::NotRegularFile(_))
     ));
     assert_eq!(fx.outputs(), published);
+}
+
+#[tokio::test]
+async fn a_file_and_a_directory_never_meet_at_one_place() {
+    use crate::events::{EventHandler, FsEvent};
+    use crate::path::AbsolutePath;
+
+    let fx = Fixture::new();
+    fx.template("tree/kept", "kept");
+    let pinned = fx.template("pinned", "pinned");
+    let mut manager = SecretFileManager::new(
+        fx.config(&[
+            "general/=@{root}/templates/tree/",
+            "general/common/nested=@{root}/templates/pinned",
+        ]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    // The directory a removed file leaves empty makes way for a file.
+    std::fs::remove_file(&pinned).unwrap();
+    let common = fx.template("tree/common", "common");
+    manager
+        .handle(vec![
+            FsEvent::Remove(AbsolutePath::new(&pinned)),
+            FsEvent::Write(AbsolutePath::new(&common)),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.outputs(),
+        tree([("general/common", "common"), ("general/kept", "kept")])
+    );
+
+    // The destination of a directory binding stays a directory even while
+    // it is empty, so no file may be bound there.
+    std::fs::create_dir(fx.root().join("templates/empty")).unwrap();
+    fx.template("named/x", "file");
+    let contested = fx.config(&["x/=@{root}/templates/empty/", "@{root}/templates/named/"]);
+    assert!(matches!(
+        SecretFileManager::new(contested, provider()),
+        Err(SecretError::StructureConflict { .. })
+    ));
+}
+
+/// A provider that fails, but only after the source it was asked about has
+/// been rewritten.
+struct RewritesThenFails(std::path::PathBuf);
+
+impl crate::provider::ReferenceParser for RewritesThenFails {
+    fn parse(&self, raw: &str) -> Option<crate::provider::SecretReference> {
+        MockProvider::default().parse(raw)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::provider::SecretsProvider for RewritesThenFails {
+    async fn fetch_map(
+        &self,
+        _: &[crate::provider::SecretReference],
+    ) -> Result<
+        std::collections::HashMap<crate::provider::SecretReference, secrecy::SecretString>,
+        ProviderError,
+    > {
+        std::fs::write(&self.0, "rewritten: {{ test:user }}").unwrap();
+        Err(ProviderError::RateLimit)
+    }
+}
+
+#[tokio::test]
+async fn passthrough_publishes_the_snapshot_that_failed_to_resolve() {
+    let fx = Fixture::new();
+    let source = fx.template("config", "user: {{ test:user }}");
+    let config = fx
+        .config(&["@{root}/templates/config"])
+        .with_failure_policy(InjectFailurePolicy::Passthrough);
+
+    SecretFileManager::new(config, Arc::new(RewritesThenFails(source)))
+        .unwrap()
+        .inject_all()
+        .await
+        .unwrap();
+
+    assert_eq!(fx.outputs(), tree([("config", "user: {{ test:user }}")]));
+}
+
+#[tokio::test]
+async fn a_destination_stays_with_its_owner_until_one_claim_is_left() {
+    use crate::events::{EventHandler, FsEvent};
+    use crate::path::AbsolutePath;
+
+    let fx = Fixture::new();
+    let first = fx.template("a/name", "first");
+    std::fs::create_dir(fx.root().join("templates/b")).unwrap();
+    let mut manager = SecretFileManager::new(
+        fx.config(&["x/=@{root}/templates/a/", "x/=@{root}/templates/b/"]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    let second = fx.template("b/name", "second");
+    manager
+        .handle(vec![FsEvent::Write(AbsolutePath::new(&second))])
+        .await
+        .unwrap();
+    assert_eq!(fx.outputs(), tree([("x/name", "first")]));
+
+    std::fs::remove_file(&first).unwrap();
+    manager
+        .handle(vec![FsEvent::Remove(AbsolutePath::new(&first))])
+        .await
+        .unwrap();
+    assert_eq!(fx.outputs(), tree([("x/name", "second")]));
 }

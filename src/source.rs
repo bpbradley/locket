@@ -1,16 +1,18 @@
 //! Disk inputs. A [`SourcePath`] as configured, what it names when a
 //! plan is built, and bounded reads of files.
 
-use crate::path::{CanonicalPath, PathError, well_formed};
+use crate::path::{AbsolutePath, CanonicalPath, PathError, well_formed};
 use crate::secrets::{MemSize, SecretError};
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use walkdir::WalkDir;
 
 /// The path of a source on disk, exactly as configured.
 ///
@@ -124,6 +126,62 @@ impl ResolvedFile {
 impl ResolvedDirectory {
     pub(crate) fn into_path(self) -> CanonicalPath {
         self.0
+    }
+}
+
+/// The regular files at or beneath one path, as they are on disk now.
+/// Links are neither followed nor reported.
+#[derive(Debug)]
+pub(crate) struct Survey {
+    root: AbsolutePath,
+    files: BTreeSet<CanonicalPath>,
+    unseen: Vec<PathBuf>,
+}
+
+impl Survey {
+    pub(crate) fn of(root: AbsolutePath) -> Self {
+        let mut files = BTreeSet::new();
+        let mut unseen = Vec::new();
+
+        for entry in WalkDir::new(&root) {
+            match entry {
+                Ok(entry) if entry.file_type().is_file() => {
+                    match CanonicalPath::try_new(entry.path()) {
+                        Ok(path) if path.as_path() == entry.path() => {
+                            files.insert(path);
+                        }
+                        // Reached through a link, or gone again already.
+                        Ok(_) | Err(SecretError::SourceMissing(_)) => {}
+                        Err(_) => unseen.push(entry.into_path()),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.io_error().map(io::Error::kind) == Some(io::ErrorKind::NotFound) => {}
+                Err(e) => unseen.push(e.path().unwrap_or(&root).to_path_buf()),
+            }
+        }
+
+        Self {
+            root,
+            files,
+            unseen,
+        }
+    }
+
+    pub(crate) fn files(&self) -> &BTreeSet<CanonicalPath> {
+        &self.files
+    }
+
+    pub(crate) fn unseen(&self) -> &[PathBuf] {
+        &self.unseen
+    }
+
+    /// Whether `path` was found missing. A path that could not be looked at
+    /// is not known to be missing.
+    pub(crate) fn rules_out(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+            && !self.files.contains(path)
+            && !self.unseen.iter().any(|hidden| path.starts_with(hidden))
     }
 }
 

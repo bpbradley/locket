@@ -47,7 +47,7 @@ pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
 
     let provider = config.provider.build().await?;
 
-    let manager = SecretFileManager::from_plan(plan, provider);
+    let mut manager = SecretFileManager::from_plan(plan, provider);
 
     manager.inject_all().await?;
 

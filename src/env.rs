@@ -65,9 +65,13 @@ enum Absence {
 }
 
 impl Absence {
-    fn read(self, path: &CanonicalPath, limit: MemSize) -> Result<Option<String>, SecretError> {
+    fn read(
+        self,
+        path: &CanonicalPath,
+        limit: MemSize,
+    ) -> Result<Option<SecretString>, SecretError> {
         match (source::read(path, limit), self) {
-            (Ok(content), _) => Ok(Some(content)),
+            (Ok(content), _) => Ok(Some(SecretString::from(content))),
             (Err(SecretError::SourceMissing(_)), Self::Tolerated) => {
                 tracing::warn!(source = %path, "env source is gone; its variables are omitted");
                 Ok(None)
@@ -120,28 +124,33 @@ impl EnvPlan {
         self.dotenv.iter().chain(named)
     }
 
-    /// Reads every input into raw, unresolved values.
-    fn read(&self, limit: MemSize, absence: Absence) -> Result<HashMap<EnvKey, String>, EnvError> {
+    /// Raw values can be literal secrets, so they and the text of every
+    /// file read are wiped on drop.
+    fn read(
+        &self,
+        limit: MemSize,
+        absence: Absence,
+    ) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
         let mut values = HashMap::new();
 
         for path in &self.dotenv {
             let Some(content) = absence.read(path, limit)? else {
                 continue;
             };
-            for item in dotenvy::from_read_iter(content.as_bytes()) {
+            for item in dotenvy::from_read_iter(content.expose_secret().as_bytes()) {
                 let (key, value) = item.map_err(|e| syntax_error(path, e))?;
                 let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
                     key,
                     file: path.to_path_buf(),
                     source,
                 })?;
-                values.insert(key, value);
+                values.insert(key, SecretString::from(value));
             }
         }
 
         for (key, source) in &self.named {
             let value = match source {
-                NamedSource::Inline(template) => Some(template.clone()),
+                NamedSource::Inline(template) => Some(SecretString::from(template.clone())),
                 NamedSource::File(path) => absence.read(path, limit)?,
             };
             if let Some(value) = value {
@@ -232,7 +241,7 @@ impl EnvManager {
         let map = tokio::task::spawn_blocking(move || plan.read(limit, absence)).await??;
         let mut references = HashSet::new();
 
-        for v in map.values() {
+        for v in map.values().map(ExposeSecret::expose_secret) {
             let tpl = Template::parse(v, &*self.provider);
             if tpl.has_secrets() {
                 for r in tpl.references() {
@@ -244,7 +253,7 @@ impl EnvManager {
         }
 
         if references.is_empty() {
-            return Ok(wrap_all(map));
+            return Ok(map);
         }
 
         let ref_vec: Vec<SecretReference> = references.into_iter().collect();
@@ -252,31 +261,22 @@ impl EnvManager {
 
         let mut result: HashMap<EnvKey, SecretString> = HashMap::with_capacity(map.len());
 
-        for (k, v) in map {
-            let tpl = Template::parse(&v, &*self.provider);
+        for (k, raw) in map {
+            let v = raw.expose_secret();
+            let tpl = Template::parse(v, &*self.provider);
 
-            if tpl.has_secrets() {
+            let resolved = if tpl.has_secrets() {
                 let rendered = tpl.render_with(|k| secrets_map.get(k).map(|s| s.expose_secret()));
-                result.insert(k, SecretString::new(rendered.into_owned().into()));
+                Some(SecretString::from(rendered.into_owned()))
             } else {
-                let trimmed = v.trim();
-                if let Some(r) = self.provider.parse(trimmed)
-                    && let Some(val) = secrets_map.get(&r)
-                {
-                    result.insert(k, val.clone());
-                    continue;
-                }
-                result.insert(k, SecretString::new(v.into()));
-            }
+                self.provider
+                    .parse(v.trim())
+                    .and_then(|r| secrets_map.get(&r).cloned())
+            };
+            result.insert(k, resolved.unwrap_or(raw));
         }
         Ok(result)
     }
-}
-
-fn wrap_all(map: HashMap<EnvKey, String>) -> HashMap<EnvKey, SecretString> {
-    map.into_iter()
-        .map(|(k, v)| (k, SecretString::new(v.into())))
-        .collect()
 }
 
 /// Reports a dotenv failure without the offending line, which `dotenvy`

@@ -10,10 +10,12 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod config;
-mod file;
+mod executor;
 mod footprint;
 mod manager;
 mod registry;
+mod resolve;
+mod route;
 #[cfg(test)]
 mod tests;
 pub use crate::secrets::config::{InjectFailurePolicy, SecretManagerArgs, SecretManagerConfig};
@@ -38,7 +40,7 @@ pub enum SecretError {
         limit: u64,
     },
 
-    #[error("collision detected: '{dst:?}' is targeted by multiple sources")]
+    #[error("collision detected: {dst:?} is the destination of both {first} and {second}")]
     Collision {
         first: String,
         second: String,
@@ -54,7 +56,7 @@ pub enum SecretError {
         second: PathBuf,
     },
 
-    #[error("structure conflict: {blocker:?} blocks {blocked:?}")]
+    #[error("structure conflict: {blocker} writes a file where {blocked} needs a directory")]
     StructureConflict { blocker: String, blocked: String },
 
     #[error("source path missing: {0:?}")]

@@ -307,7 +307,7 @@ impl VolumeRegistry {
         }
 
         let provider = self.providers.provider(&spec.provider).await?;
-        let manager = SecretFileManager::from_plan(plan, provider);
+        let mut manager = SecretFileManager::from_plan(plan, provider);
 
         manager.inject_all().await.map_err(LocketError::Secret)?;
 

@@ -279,6 +279,11 @@ impl PhysicalPath {
     pub fn contains(&self, other: &PhysicalPath) -> bool {
         other.0.starts_with(&self.0)
     }
+    /// Where a confined write to `relative` lands, since such a write follows
+    /// no link on the way.
+    pub(crate) fn join(&self, relative: &Path) -> Self {
+        Self(self.0.join(relative))
+    }
 }
 
 impl From<CanonicalPath> for PhysicalPath {

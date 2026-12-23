@@ -1,12 +1,9 @@
-//! What an injection reads and writes, compared by physical location.
-//!
-//! Locket must never write over something it reads, and two bindings must
-//! never write the same file. Both are decided here, on physical paths, so
-//! an alias through a symbolic link cannot hide an overlap.
+//! What an injection reads and writes, compared by physical location so a
+//! link cannot hide an overlap. Locket must never write over something it
+//! reads. Which binding may write a file is the registry's business.
 
 use crate::path::{AbsolutePath, CanonicalPath, PhysicalPath};
 use crate::secrets::SecretError;
-use std::collections::BTreeMap;
 
 #[derive(Debug)]
 enum Input {
@@ -61,22 +58,18 @@ fn destructive(src: &PhysicalPath, dst: &PhysicalPath) -> SecretError {
     }
 }
 
-/// The inputs and outputs recorded so far.
-///
-/// Every addition is checked against what is already recorded, so a
-/// footprint never holds a conflicting pair.
+/// Every addition is checked against what is already recorded.
 #[derive(Debug, Default)]
 pub(super) struct Footprint {
     inputs: Vec<Input>,
     trees: Vec<PhysicalPath>,
     reserved: Vec<PhysicalPath>,
-    /// Every file written, with a label for what feeds it.
-    files: BTreeMap<PhysicalPath, String>,
+    files: Vec<PhysicalPath>,
 }
 
 impl Footprint {
     fn outputs(&self) -> impl Iterator<Item = Output<'_>> {
-        let files = self.files.keys().map(Output::File);
+        let files = self.files.iter().map(Output::File);
         let trees = self.trees.iter().map(Output::Tree);
         let reserved = self.reserved.iter().map(Output::Reserved);
         reserved.chain(trees).chain(files)
@@ -110,63 +103,15 @@ impl Footprint {
         Ok(())
     }
 
-    pub(super) fn write_tree(&mut self, root: &AbsolutePath) -> Result<(), SecretError> {
-        let root = root.physical()?;
-        self.permitted(Output::Tree(&root))?;
-        self.trees.push(root);
+    pub(super) fn write_tree(&mut self, root: &PhysicalPath) -> Result<(), SecretError> {
+        self.permitted(Output::Tree(root))?;
+        self.trees.push(root.clone());
         Ok(())
     }
 
-    /// Records a file output fed by `feeder`.
-    pub(super) fn write_file(
-        &mut self,
-        dest: &AbsolutePath,
-        feeder: impl Into<String>,
-    ) -> Result<(), SecretError> {
-        let dest = dest.physical()?;
-        self.permitted(Output::File(&dest))?;
-
-        let feeder = feeder.into();
-        if let Some(first) = self.files.get(&dest) {
-            return Err(SecretError::Collision {
-                first: first.clone(),
-                second: feeder,
-                dst: dest.into_inner(),
-            });
-        }
-        if let Some(blocker) = self.file_above(&dest) {
-            return Err(SecretError::StructureConflict {
-                blocker: blocker.clone(),
-                blocked: feeder,
-            });
-        }
-        if let Some(blocked) = self.file_below(&dest) {
-            return Err(SecretError::StructureConflict {
-                blocker: feeder,
-                blocked: blocked.clone(),
-            });
-        }
-
-        self.files.insert(dest, feeder);
+    pub(super) fn write_file(&mut self, dest: &PhysicalPath) -> Result<(), SecretError> {
+        self.permitted(Output::File(dest))?;
+        self.files.push(dest.clone());
         Ok(())
-    }
-
-    /// The feeder of a recorded file that `path` would have to pass through.
-    fn file_above(&self, path: &PhysicalPath) -> Option<&String> {
-        path.as_path()
-            .ancestors()
-            .skip(1)
-            .find_map(|ancestor| self.files.get(ancestor))
-    }
-
-    /// The feeder of a recorded file that lies beneath `path`.
-    fn file_below(&self, path: &PhysicalPath) -> Option<&String> {
-        // Paths order component-wise, so everything beneath `path` follows
-        // it directly.
-        self.files
-            .range::<PhysicalPath, _>(path..)
-            .next()
-            .filter(|(next, _)| path.contains(next))
-            .map(|(_, feeder)| feeder)
     }
 }

@@ -50,7 +50,7 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     let command = config.cmd;
     let mut process = ProcessManager::new(env_manager, command, interactive, config.timeout);
 
-    let files = SecretFileManager::from_plan(plan, provider);
+    let mut files = SecretFileManager::from_plan(plan, provider);
 
     // Initial Start
     info!("resolving environment and starting process...");
