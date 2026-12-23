@@ -1,0 +1,113 @@
+//! The paths a handler asks the filesystem monitor to watch.
+
+use crate::path::AbsolutePath;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// How far below a watched path changes are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    /// The path itself and, for a directory, its entries.
+    Shallow,
+    /// Everything beneath the directory.
+    Recursive,
+}
+
+/// What to watch, with each directory at the greatest depth asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watches {
+    dirs: BTreeMap<AbsolutePath, Depth>,
+    files: BTreeSet<AbsolutePath>,
+}
+
+impl Watches {
+    /// Reports every change beneath `dir`.
+    pub fn tree(&mut self, dir: impl Into<AbsolutePath>) {
+        self.dir(dir.into(), Depth::Recursive);
+    }
+
+    /// Reports changes to `file` through two watches, since each misses
+    /// what the other sees. The one on the file is lost when the file is
+    /// deleted or replaced by a rename, which is how most editors save. The
+    /// one on its directory never hears of a write made through another
+    /// name for the file, such as a single file mounted into a container.
+    ///
+    /// The directory reports the siblings of `file` too, so a handler has
+    /// to pick out the paths it reads.
+    pub fn file(&mut self, file: impl AsRef<Path>) {
+        let file = AbsolutePath::new(file);
+        // Only the root has no parent, and the root is not a file.
+        if let Some(dir) = file.parent() {
+            self.dir(dir, Depth::Shallow);
+        }
+        self.files.insert(file);
+    }
+
+    pub fn merge(&mut self, other: Watches) {
+        for (dir, depth) in other.dirs {
+            self.dir(dir, depth);
+        }
+        self.files.extend(other.files);
+    }
+
+    fn dir(&mut self, dir: AbsolutePath, depth: Depth) {
+        let held = self.dirs.entry(dir).or_insert(depth);
+        *held = (*held).max(depth);
+    }
+
+    /// What to register with the monitor. A directory beneath a recursive
+    /// watch is left out: registering it again would make some monitors
+    /// stop following the directories created inside it.
+    pub fn targets(&self) -> impl Iterator<Item = (&AbsolutePath, Depth)> {
+        let dirs = self
+            .dirs
+            .iter()
+            .filter(|(dir, _)| !self.covered(dir))
+            .map(|(dir, depth)| (dir, *depth));
+        let files = self.files.iter().map(|file| (file, Depth::Shallow));
+        dirs.chain(files)
+    }
+
+    fn covered(&self, dir: &AbsolutePath) -> bool {
+        dir.ancestors()
+            .skip(1)
+            .any(|above| self.dirs.get(above) == Some(&Depth::Recursive))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_directories_are_registered_once_at_the_greatest_depth() {
+        let mut watches = Watches::default();
+        watches.file("/etc/app/app.env");
+        watches.file("/etc/app/other.env");
+        watches.tree(AbsolutePath::new("/tpl"));
+        watches.file("/tpl/sub/pinned");
+        watches.tree(AbsolutePath::new("/tpl/sub/deeper"));
+
+        let mut other = Watches::default();
+        other.file("/srv/conf/one");
+        other.tree(AbsolutePath::new("/srv/conf"));
+        watches.merge(other);
+
+        let targets: Vec<_> = watches
+            .targets()
+            .map(|(path, depth)| (path.to_str().unwrap(), depth))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("/etc/app", Depth::Shallow),
+                ("/srv/conf", Depth::Recursive),
+                ("/tpl", Depth::Recursive),
+                ("/etc/app/app.env", Depth::Shallow),
+                ("/etc/app/other.env", Depth::Shallow),
+                ("/srv/conf/one", Depth::Shallow),
+                ("/tpl/sub/pinned", Depth::Shallow),
+            ]
+        );
+    }
+}

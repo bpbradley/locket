@@ -8,8 +8,7 @@
 use crate::{
     binding::EnvKey,
     env::{EnvError, EnvManager},
-    events::{Changes, EventHandler, HandlerError, wait_for_signal},
-    path::AbsolutePath,
+    events::{Changes, EventHandler, HandlerError, Watches, wait_for_signal},
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -454,12 +453,16 @@ impl Drop for ProcessManager {
 
 #[async_trait]
 impl EventHandler for ProcessManager {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        self.env.files()
+    fn watches(&self) -> Watches {
+        let mut watches = Watches::default();
+        for file in self.env.files() {
+            watches.file(file);
+        }
+        watches
     }
 
     async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
-        if changes.is_empty() {
+        if !changes.affects(|path| self.env.tracks(path)) {
             return Ok(());
         }
         match self.env.reload().await {
@@ -523,21 +526,9 @@ mod tests {
     use super::*;
     use crate::env::EnvPlan;
     use crate::events::FsEvent;
-    use crate::testing::{Fixture, MockProvider};
+    use crate::path::AbsolutePath;
+    use crate::testing::{Fixture, MockProvider, wait_for_content};
     use std::path::Path;
-
-    async fn wait_for_content(path: &Path, expected: &str) {
-        for _ in 0..200 {
-            if std::fs::read_to_string(path).is_ok_and(|content| content == expected) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!(
-            "{path:?} never held {expected:?}, last content: {:?}",
-            std::fs::read_to_string(path)
-        );
-    }
 
     #[tokio::test]
     async fn the_child_restarts_only_when_its_environment_changes() {
@@ -549,18 +540,23 @@ mod tests {
         let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
         let cmd = ShellCommand::new("sh".into(), vec!["-c".into(), record_start]);
         let mut process = ProcessManager::new(env, cmd, false, Duration::from_secs(5));
-        let changed = Changes::from_iter([FsEvent::Changed(AbsolutePath::new(&env_file))]);
+        let touched = |path: &Path| Changes::from_iter([FsEvent::Changed(AbsolutePath::new(path))]);
+        let changed = touched(&env_file);
+        let sibling = touched(&fx.root().join("other.env"));
 
         process.start().await.unwrap();
-        wait_for_content(&starts, "1\n").await;
+        wait_for_content(&starts, Some("1\n")).await;
 
         std::fs::write(&env_file, "# rewritten, same variables\nFOO=1\n").unwrap();
         process.handle(&changed).await.unwrap();
         std::fs::write(&env_file, "FOO=2\n").unwrap();
+        process.handle(&sibling).await.unwrap();
+        std::fs::write(&env_file, "FOO=3\n").unwrap();
         process.handle(&changed).await.unwrap();
 
-        // A restart for the unchanged rewrite would have recorded "1" twice.
-        wait_for_content(&starts, "1\n2\n").await;
+        // A restart for the unchanged rewrite would have recorded "1" twice,
+        // and one for the file beside the env file would have recorded "2".
+        wait_for_content(&starts, Some("1\n3\n")).await;
         process.cleanup().await;
     }
 }

@@ -7,7 +7,7 @@
 //! Implementers provide a `EventHandler` trait to specify which paths to watch
 //! and how to handle the resulting events.
 
-use crate::events::{EventHandler, FsEvent, FsEventRegistry};
+use crate::events::{Depth, EventHandler, FsEvent, FsEventRegistry};
 use notify::{
     Event, RecursiveMode, Result as NotifyResult, Watcher,
     event::{EventKind, ModifyKind, RenameMode},
@@ -67,7 +67,7 @@ impl<H: EventHandler> FsWatcher<H> {
     /// Run the watcher loop until `shutdown` resolves.
     ///
     /// This blocks the current task. It will:
-    /// 1. Register watches on all paths provided by the handler.
+    /// 1. Register the watches the handler asks for.
     /// 2. Buffer incoming events.
     /// 3. Wait for the `debounce` duration to pass without new events.
     /// 4. Flush the coalesced events to `handler.handle()`.
@@ -80,17 +80,16 @@ impl<H: EventHandler> FsWatcher<H> {
         let mut watcher = recommended_watcher(move |res| {
             let _ = tx_fs.blocking_send(res);
         })?;
-        for watched in self.handler.paths() {
-            if !watched.exists() {
-                return Err(WatchError::SourceMissing(watched.to_path_buf()));
+        for (path, depth) in self.handler.watches().targets() {
+            if !path.exists() {
+                return Err(WatchError::SourceMissing(path.to_path_buf()));
             }
-            let mode = if watched.is_dir() {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
+            let mode = match depth {
+                Depth::Shallow => RecursiveMode::NonRecursive,
+                Depth::Recursive => RecursiveMode::Recursive,
             };
-            watcher.watch(&watched, mode)?;
-            info!(path=?watched, "watching for changes");
+            watcher.watch(path, mode)?;
+            info!(?path, ?depth, "watching for changes");
         }
 
         loop {

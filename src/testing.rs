@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Serves a fixed map of `test:` references, counts fetches and can
 /// simulate an outage.
@@ -179,6 +180,22 @@ pub fn tree<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> BTreeM
         .into_iter()
         .map(|(path, content)| (path.to_string(), content.to_string()))
         .collect()
+}
+
+/// Waits for `path` to hold `expected`, or to be gone when `expected` is
+/// `None`. For tests that watch the work of another task or process.
+pub async fn wait_for_content(path: &Path, expected: Option<&str>) {
+    let read = || std::fs::read_to_string(path).ok();
+    for _ in 0..200 {
+        if read().as_deref() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "{path:?} never became {expected:?}, last content: {:?}",
+        read()
+    );
 }
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());

@@ -3,7 +3,7 @@
 //! [`InjectionPlan`] validates a configuration. [`SecretFileManager`] keeps
 //! its outputs in line with its sources.
 
-use crate::events::{Changes, EventHandler, HandlerError};
+use crate::events::{Changes, EventHandler, HandlerError, Watches};
 use crate::path::{AbsolutePath, ConfinedPath};
 use crate::provider::SecretsProvider;
 use crate::secrets::SecretError;
@@ -192,8 +192,16 @@ fn report(conflict: &Conflict) {
 /// disk.
 #[async_trait]
 impl EventHandler for SecretFileManager {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        self.sources()
+    fn watches(&self) -> Watches {
+        let mut watches = Watches::default();
+        for route in self.registry.routes().iter() {
+            match route.origin() {
+                Origin::Tree(dir) => watches.tree(dir.clone()),
+                Origin::File(file) => watches.file(file),
+                Origin::Inline(_) => {}
+            }
+        }
+        watches
     }
 
     async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {

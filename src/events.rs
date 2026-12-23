@@ -21,6 +21,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+mod watches;
+
+pub use watches::{Depth, Watches};
+
 /// A unified error type for the event loop.
 ///
 /// Serves largely as a control plane for error propagation. It normalizes
@@ -69,14 +73,15 @@ impl HandlerError {
 /// The primary interface for components that participate in the event loop.
 ///
 /// Implementors of this trait are reactors. They define the scope of
-/// interest (`paths`) and the logic to execute when the state changes (`handle`).
+/// interest (`watches`) and the logic to execute when the state changes (`handle`).
 #[async_trait]
 pub trait EventHandler: Send + Sync {
-    /// Defines the scope of resources this handler is interested in.
+    /// What this handler wants reports about.
     ///
     /// The event loop uses this to configure the underlying monitors (e.g., `inotify`).
-    /// The handler must guarantee that these resources are valid targets for monitoring.
-    fn paths(&self) -> Vec<AbsolutePath>;
+    /// A watched directory reports more than the handler reads, so `handle`
+    /// has to pick out the paths it cares about.
+    fn watches(&self) -> Watches;
 
     /// Reacts to what one quiet period left behind.
     ///
@@ -122,8 +127,8 @@ impl<H: EventHandler> StoppableHandler<H> {
 
 #[async_trait]
 impl<H: EventHandler> EventHandler for StoppableHandler<H> {
-    fn paths(&self) -> Vec<crate::path::AbsolutePath> {
-        self.inner.paths()
+    fn watches(&self) -> Watches {
+        self.inner.watches()
     }
 
     async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {

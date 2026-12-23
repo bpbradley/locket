@@ -3,14 +3,12 @@ use crate::{
     binding::EnvSecret,
     env::{EnvManager, EnvPlan},
     error::LocketError,
-    events::{Changes, EventHandler, HandlerError},
-    path::AbsolutePath,
+    events::{Changes, EventHandler, HandlerError, Watches},
     process::ProcessManager,
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
 };
 use futures::future::BoxFuture;
-use std::collections::HashSet;
 use tracing::{debug, info};
 
 pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
@@ -78,37 +76,26 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
 struct ExecOrchestrator {
     process: ProcessManager,
     files: SecretFileManager,
-    process_paths: HashSet<AbsolutePath>,
 }
 
 impl ExecOrchestrator {
     pub fn new(process: ProcessManager, files: SecretFileManager) -> Self {
-        let process_paths = process.paths().into_iter().collect();
-        Self {
-            process,
-            files,
-            process_paths,
-        }
+        Self { process, files }
     }
 }
 
 #[async_trait::async_trait]
 impl EventHandler for ExecOrchestrator {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        let mut p = self.files.paths();
-        p.extend(self.process.paths());
-        p
+    fn watches(&self) -> Watches {
+        let mut watches = self.files.watches();
+        watches.merge(self.process.watches());
+        watches
     }
 
+    /// Each handler picks the paths it reads out of the batch.
     async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
-        // SecretFileManager only looks at the paths it reads.
         self.files.handle(changes).await?;
-
-        if changes.affects(|path| self.process_paths.contains(path)) {
-            self.process.handle(changes).await?;
-        }
-
-        Ok(())
+        self.process.handle(changes).await
     }
 
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
