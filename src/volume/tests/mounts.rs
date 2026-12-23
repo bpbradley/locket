@@ -1,0 +1,166 @@
+//! When a volume is mounted, filled and released.
+
+use super::*;
+
+#[tokio::test]
+async fn bindings_materialize_inside_the_mountpoint() {
+    let host = Host::new();
+    host.fx.template("cert.pem", "cert {{ test:key }}");
+    host.fx.template("token", "token {{ test:key }}");
+    let registry = host.start().await;
+
+    registry
+        .create(
+            name("app"),
+            host.options(&[
+                ("secret.db/password", "{{ test:key }}"),
+                ("secret.certs/", "@{root}/templates/cert.pem"),
+                ("secret", "@{root}/templates/token"),
+            ]),
+        )
+        .await
+        .unwrap();
+    let mountpoint = registry.mount(&name("app"), &mount_id()).await.unwrap();
+
+    assert_eq!(mountpoint, host.mountpoint("app"));
+    assert_eq!(
+        Fixture::tree(&mountpoint),
+        tree([
+            ("certs/cert.pem", "cert value"),
+            ("db/password", "value"),
+            ("token", "token value"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_mount_is_released_when_its_last_consumer_leaves_even_after_a_restart() {
+    for resumes in [true, false] {
+        let host = Host::new();
+        let registry = host.start().await;
+        let app = name("app");
+        registry
+            .create(
+                app.clone(),
+                host.options(&[("secret.key", "{{ test:key }}")]),
+            )
+            .await
+            .unwrap();
+        let [first, second] = ["first", "second"].map(|id| MountId::new(id).unwrap());
+        registry.mount(&app, &first).await.unwrap();
+        registry.mount(&app, &second).await.unwrap();
+        let mountpoint = host.mountpoint("app");
+
+        drop(registry);
+        host.providers.unavailable.store(!resumes, Ordering::SeqCst);
+        let registry = host.start().await;
+
+        registry.unmount(&app, &first).await.unwrap();
+        assert!(host.mounter.holds(&mountpoint), "resumes: {resumes}");
+        registry.unmount(&app, &second).await.unwrap();
+        assert!(!host.mounter.holds(&mountpoint), "resumes: {resumes}");
+    }
+}
+
+#[tokio::test]
+async fn a_mount_nobody_uses_is_released_at_start_and_on_removal() {
+    let host = Host::new();
+    host.save(&[("legacy", LEGACY)]);
+    host.mounter.leave_mounted(&host.mountpoint("legacy"));
+    let registry = host.start().await;
+
+    assert!(!host.mounter.holds(&host.mountpoint("legacy")));
+    assert_eq!(host.providers.requests(), 0);
+    registry.remove(&name("legacy")).await.unwrap();
+
+    // A consumer whose unmount never arrives keeps the mount until Docker
+    // removes the volume, which it only does once nothing uses it.
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+    registry.mount(&app, &mount_id()).await.unwrap();
+    drop(registry);
+    let registry = host.start().await;
+
+    assert!(host.mounter.holds(&host.mountpoint("app")));
+    registry.remove(&app).await.unwrap();
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+
+    drop(registry);
+    assert!(listed(&host.start().await).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_provisioning_releases_only_the_mount_it_acquired() {
+    let host = Host::new();
+    host.fx.template("late", "{{ test:absent }}");
+    let registry = host.start().await;
+    let owner = format!("{}:{}", nix::unistd::getuid(), nix::unistd::getgid());
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[
+                ("user", &owner),
+                ("inject-failure-policy", "error"),
+                ("secret.late", "@{root}/templates/late"),
+            ]),
+        )
+        .await
+        .unwrap();
+    let mountpoint = host.mountpoint("app");
+    let failure = || async {
+        registry
+            .mount(&app, &mount_id())
+            .await
+            .expect_err("provisioning must fail")
+    };
+    let on = |switch: &AtomicBool| switch.store(true, Ordering::SeqCst);
+    let off = |switch: &AtomicBool| switch.store(false, Ordering::SeqCst);
+
+    // Each of these fails after the mount was acquired.
+    on(&host.mounter.fail_chown);
+    assert!(failure().await.to_string().contains("chown refused"));
+    assert!(!host.mounter.holds(&mountpoint));
+    off(&host.mounter.fail_chown);
+
+    on(&host.providers.unavailable);
+    assert!(failure().await.to_string().contains("provider unavailable"));
+    assert!(!host.mounter.holds(&mountpoint));
+    off(&host.providers.unavailable);
+
+    // With nothing else broken the initial injection fails, because the
+    // template references a secret the provider does not have.
+    let injection = failure().await;
+    assert!(
+        matches!(injection, PluginError::Locket(LocketError::Secret(_))),
+        "{injection:?}"
+    );
+    assert!(!host.mounter.holds(&mountpoint));
+
+    on(&host.mounter.fail_unmount);
+    let unreleased = failure().await;
+    assert!(
+        matches!(unreleased, PluginError::Rollback { .. }),
+        "a failed release must be reported: {unreleased}"
+    );
+    off(&host.mounter.fail_unmount);
+
+    // A mount that predates the attempt may be in use and must survive.
+    host.mounter.leave_mounted(&mountpoint);
+    on(&host.providers.unavailable);
+    failure().await;
+    assert!(host.mounter.holds(&mountpoint));
+    off(&host.providers.unavailable);
+    failure().await;
+    assert!(host.mounter.holds(&mountpoint));
+
+    host.fx.template("late", "arrived");
+    let served = registry.mount(&app, &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&served), tree([("late", "arrived")]));
+}

@@ -1,0 +1,127 @@
+//! Volume options, at creation and when restored from saved state.
+
+use super::*;
+
+#[tokio::test]
+async fn creation_rejects_options_that_cannot_be_provisioned_safely() {
+    let host = Host::new();
+    let sentinel = host.fx.write("outside/sentinel", "original");
+    let registry = host.start().await;
+
+    let rejected: [&[(&str, &str)]; 4] = [
+        &[("secret.{root}/outside/sentinel", "replaced")],
+        &[("secret.../../outside/sentinel", "replaced")],
+        &[("secret.a/../../../outside/sentinel", "replaced")],
+        // The volume would be written into the directory it reads from.
+        &[("secret.all/", "@{root}")],
+    ];
+    for options in rejected {
+        let result = registry.create(name("app"), host.options(options)).await;
+        assert!(
+            matches!(result, Err(PluginError::Validation(_))),
+            "{options:?} should be rejected, got {result:?}"
+        );
+    }
+
+    assert!(listed(&registry).await.is_empty());
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "original");
+    assert_eq!(host.mounter.mounts(), 0);
+    assert_eq!(host.providers.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_source_that_does_not_exist_yet_fails_the_mount_not_the_creation() {
+    let host = Host::new();
+    let registry = host.start().await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret", "@{root}/templates/later")]),
+        )
+        .await
+        .unwrap();
+
+    let result = registry.mount(&app, &mount_id()).await;
+    assert!(
+        matches!(result, Err(PluginError::Validation(_))),
+        "{result:?}"
+    );
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+
+    host.fx.template("later", "arrived");
+    let mountpoint = registry.mount(&app, &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&mountpoint), tree([("later", "arrived")]));
+}
+
+#[tokio::test]
+async fn restored_volume_with_invalid_options_is_kept_but_never_provisioned() {
+    let host = Host::new();
+    let sentinel = host.fx.write("outside/sentinel", "original");
+    host.save(&[
+        ("good", &[("secret.key", "{{ test:key }}")]),
+        ("legacy", LEGACY),
+    ]);
+    let registry = host.start().await;
+
+    assert_eq!(listed(&registry).await, ["good", "legacy"]);
+    assert_eq!(host.providers.requests(), 0);
+
+    let good = registry.mount(&name("good"), &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&good), tree([("key", "value")]));
+
+    let error = registry
+        .mount(&name("legacy"), &mount_id())
+        .await
+        .expect_err("an absolute destination must not be provisioned")
+        .to_string();
+    assert!(!error.contains("inline-marker"), "{error}");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "original");
+    assert!(!host.mountpoint("legacy").exists());
+    assert_eq!(host.mounter.mounts(), 1);
+    assert_eq!(host.providers.requests(), 1);
+
+    registry
+        .create(name("extra"), DockerOptions::new())
+        .await
+        .unwrap();
+    drop(registry);
+    let registry = host.start().await;
+
+    assert_eq!(listed(&registry).await, ["extra", "good", "legacy"]);
+    assert_eq!(
+        host.saved_options("legacy"),
+        serde_json::to_value(host.options(LEGACY)).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn volume_settings_reach_the_mount_and_the_injection() {
+    let host = Host::new();
+    host.fx.template("big", "seventeen bytes..");
+    let registry = host.start().await;
+    registry
+        .create(
+            name("app"),
+            host.options(&[
+                ("size", "2M"),
+                ("max-file-size", "16"),
+                ("secret.big", "@{root}/templates/big"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let result = registry.mount(&name("app"), &mount_id()).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PluginError::Locket(LocketError::Secret(
+                SecretError::SourceTooLarge { limit: 16, .. }
+            )))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(host.mounter.capacity(), Some(MemSize::from_mb(2)));
+}
