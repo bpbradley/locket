@@ -10,7 +10,7 @@ use crate::secrets::SecretError;
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
 use crate::secrets::executor::{Executor, OnFailure};
 use crate::secrets::footprint::Footprint;
-use crate::secrets::registry::{Conflict, Registry, Rival};
+use crate::secrets::registry::{Blocker, Conflict, Registry};
 use crate::secrets::resolve::Resolver;
 use crate::secrets::route::{Origin, Routes};
 use crate::source::Survey;
@@ -204,14 +204,14 @@ impl SecretFileManager {
 }
 
 fn report(conflict: &Conflict) {
-    let rival: &dyn std::fmt::Display = match &conflict.rival {
-        Rival::Claim(input) => input,
-        Rival::Tree(source) => source,
+    let blocker: &dyn std::fmt::Display = match &conflict.blocker {
+        Blocker::Claim(input) => input,
+        Blocker::Tree(source) => source,
     };
     warn!(
-        source = %conflict.contender.input,
+        source = %conflict.blocked.input,
         destination = ?conflict.dest,
-        held_by = %rival,
+        held_by = %blocker,
         "destination is already taken; the source stays unpublished until it is free"
     );
 }

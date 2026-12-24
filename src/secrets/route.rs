@@ -21,19 +21,19 @@ pub(super) struct RouteId(usize);
 /// however their paths are spelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Destination {
-    path: ConfinedPath,
+    confined: ConfinedPath,
     place: PhysicalPath,
 }
 
 impl Destination {
-    pub(super) fn new(path: ConfinedPath) -> Result<Self, LookupError> {
-        let place = path.root().physical()?.join(path.relative());
-        Ok(Self { path, place })
+    pub(super) fn new(confined: ConfinedPath) -> Result<Self, LookupError> {
+        let place = confined.root().physical()?.join(confined.relative());
+        Ok(Self { confined, place })
     }
 
     fn child(&self, relative: &Path) -> Option<Self> {
         Some(Self {
-            path: self.path.join(relative)?,
+            confined: self.confined.join(relative)?,
             place: self.place.join(relative),
         })
     }
@@ -42,8 +42,13 @@ impl Destination {
         &self.place
     }
 
-    pub(super) fn into_parts(self) -> (ConfinedPath, PhysicalPath) {
-        (self.path, self.place)
+    /// The path as the configuration defines it.
+    pub(super) fn path(&self) -> &AbsolutePath {
+        self.confined.path()
+    }
+
+    pub(super) fn confined(&self) -> &ConfinedPath {
+        &self.confined
     }
 }
 
@@ -154,6 +159,13 @@ pub(super) struct Claim {
     pub(super) input: Input,
 }
 
+/// A claim and the destination its file goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Placement {
+    pub(super) claim: Claim,
+    pub(super) dest: Destination,
+}
+
 /// The distinct routes of a configuration, each under the position of the
 /// first binding that asked for it.
 #[derive(Debug)]
@@ -250,7 +262,7 @@ impl Routes {
     }
 
     /// The claims that hold whatever is on disk: one per inline binding.
-    pub(super) fn standing(&self) -> impl Iterator<Item = (Claim, Destination)> {
+    pub(super) fn standing(&self) -> impl Iterator<Item = Placement> {
         self.identified()
             .filter_map(|(id, route)| match &route.origin {
                 Origin::Inline(text) => {
@@ -258,7 +270,10 @@ impl Routes {
                         route: id,
                         text: text.clone(),
                     });
-                    Some((Claim { route: id, input }, route.dest.clone()))
+                    Some(Placement {
+                        claim: Claim { route: id, input },
+                        dest: route.dest.clone(),
+                    })
                 }
                 Origin::File(_) | Origin::Tree(_) => None,
             })
@@ -266,16 +281,19 @@ impl Routes {
 
     /// A route that names the file itself beats every directory route. Among
     /// directory routes only the deepest directory that holds the file counts.
-    pub(super) fn select(&self, source: &CanonicalPath) -> Vec<(Claim, Destination)> {
-        let claim = |route| Claim {
-            route,
-            input: Input::Disk(source.clone()),
+    pub(super) fn select(&self, source: &CanonicalPath) -> Vec<Placement> {
+        let placed = |route, dest| Placement {
+            claim: Claim {
+                route,
+                input: Input::Disk(source.clone()),
+            },
+            dest,
         };
 
         let exact: Vec<_> = self
             .identified()
             .filter(|(_, route)| matches!(&route.origin, Origin::File(file) if file == source))
-            .map(|(id, route)| (claim(id), route.dest.clone()))
+            .map(|(id, route)| placed(id, route.dest.clone()))
             .collect();
         if !exact.is_empty() {
             return exact;
@@ -304,7 +322,7 @@ impl Routes {
             .into_iter()
             .filter(|(_, _, root, _)| root.as_os_str().len() == deepest)
             .filter_map(|(id, route, _, relative)| {
-                route.dest.child(relative).map(|dest| (claim(id), dest))
+                route.dest.child(relative).map(|dest| placed(id, dest))
             })
             .collect()
     }
@@ -318,14 +336,14 @@ impl Routes {
         let route = &self.0[&route];
         let dest = &route.dest;
         if matches!(route.origin, Origin::Tree(_)) {
-            return dest.path.path().clone();
+            return dest.path().clone();
         }
 
-        let root = dest.path.root();
+        let root = dest.confined.root();
         dest.place
             .as_path()
             .ancestors()
-            .zip(dest.path.relative().ancestors())
+            .zip(dest.confined.relative().ancestors())
             .skip(1)
             .find(|(place, _)| {
                 self.directories()

@@ -52,8 +52,8 @@ pub enum SecretError {
         dst: PathBuf,
     },
 
-    #[error("structure conflict: {blocker} writes a file where {blocked} needs a directory")]
-    StructureConflict { blocker: String, blocked: String },
+    #[error("structure conflict: {file} writes a file where {directory} needs a directory")]
+    StructureConflict { file: String, directory: String },
 
     #[error("source path missing: {0:?}")]
     SourceMissing(PathBuf),

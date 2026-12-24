@@ -102,7 +102,7 @@ impl Executor {
             removals
                 .into_iter()
                 .map(|removal| {
-                    let result = write::remove(&removal.dest, &removal.keep);
+                    let result = write::remove(removal.placement.dest.confined(), &removal.keep);
                     (removal, result)
                 })
                 .collect::<Vec<_>>()
@@ -115,12 +115,13 @@ impl Executor {
                 for (removal, result) in removed {
                     match result {
                         Ok(()) => {
-                            debug!(dst = ?removal.dest.path(), "removed an output");
+                            debug!(dst = ?removal.placement.dest.path(), "removed an output");
                             report.outcomes.push(removal.outcome(Done::Removed));
                         }
                         Err(e) => {
-                            report.fail(on_failure, removal.dest.path(), e.into());
-                            stuck.push(removal.place.clone());
+                            let dest = &removal.placement.dest;
+                            report.fail(on_failure, dest.path(), e.into());
+                            stuck.push(dest.place().clone());
                             report.outcomes.push(removal.outcome(Done::RemovalFailed));
                         }
                     }
@@ -155,7 +156,7 @@ impl Executor {
                     match result {
                         Ok(()) => report.outcomes.push(target.outcome(Done::Published(how))),
                         Err(e) => {
-                            report.fail(on_failure, target.dest.path(), e.into());
+                            report.fail(on_failure, target.placement.dest.path(), e.into());
                             report.outcomes.push(target.outcome(Done::Failed));
                         }
                     }
@@ -214,7 +215,8 @@ impl Executor {
             targets
                 .into_iter()
                 .map(|target| {
-                    let result = writer.atomic_write(&target.dest, text.expose().as_bytes());
+                    let dest = target.placement.dest.confined();
+                    let result = writer.atomic_write(dest, text.expose().as_bytes());
                     (target, result)
                 })
                 .collect()

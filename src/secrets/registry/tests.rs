@@ -40,19 +40,23 @@ struct Planned {
 }
 
 fn planned(fx: &Fixture, changes: &ChangeSet) -> Planned {
-    let dest = |dest: &ConfinedPath| beneath_root(dest.path(), fx.out());
+    let dest = |placement: &Placement| beneath_root(placement.dest.path(), fx.out());
     Planned {
-        removed: changes.removals.iter().map(|r| dest(&r.dest)).collect(),
+        removed: changes
+            .removals
+            .iter()
+            .map(|r| dest(&r.placement))
+            .collect(),
         written: changes
             .materializations
             .values()
             .flatten()
-            .map(|m| dest(&m.dest))
+            .map(|m| dest(&m.placement))
             .collect(),
         blocked: changes
             .conflicts
             .iter()
-            .map(|conflict| source(fx, &conflict.contender.input))
+            .map(|conflict| source(fx, &conflict.blocked.input))
             .collect(),
     }
 }
@@ -79,8 +83,8 @@ fn owners(registry: &Registry, fx: &Fixture) -> Vec<(String, String)> {
         .filter_map(|output| output.owner.as_ref())
         .map(|owner| {
             (
-                beneath_root(owner.holder.dest.path(), fx.out()),
-                source(fx, &owner.holder.claim.input),
+                beneath_root(owner.placement.dest.path(), fx.out()),
+                source(fx, &owner.placement.claim.input),
             )
         })
         .collect()
@@ -96,13 +100,13 @@ fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> Vec<(String, String)> {
 /// Each claim either owns its place or is blocked, each owner still claims
 /// its place, and no owner writes through another owner's file.
 fn assert_consistent(registry: &Registry) {
-    let contenders = registry.contenders();
+    let claims = registry.claims();
 
-    for (place, holders) in &contenders {
-        for holder in holders {
-            let owns = registry.owner(place.as_path()) == Some(holder);
-            let blocked = registry.blocked.contains(&holder.claim);
-            assert_ne!(owns, blocked, "{holder:?} at {place}");
+    for (place, asked) in &claims {
+        for placement in asked {
+            let owns = registry.owner(place.as_path()) == Some(placement);
+            let blocked = registry.blocked.contains(&placement.claim);
+            assert_ne!(owns, blocked, "{placement:?} at {place}");
         }
     }
 
@@ -114,7 +118,7 @@ fn assert_consistent(registry: &Registry) {
         .collect();
     for place in &owned {
         let owner = registry.owner(place.as_path()).unwrap();
-        assert!(contenders[*place].contains(owner), "stale owner at {place}");
+        assert!(claims[*place].contains(owner), "stale owner at {place}");
     }
     for pair in owned.windows(2) {
         assert!(
@@ -254,7 +258,8 @@ fn a_file_and_a_path_beneath_it_are_never_owned_together() {
     look(&mut registry, &fx, "templates/pinned");
     let changes = registry.plan();
     let waiting: Vec<_> = changes.materializations.values().flatten().collect();
-    assert_eq!(waiting[0].after, [changes.removals[0].place.clone()]);
+    let removed = changes.removals[0].placement.dest.place();
+    assert_eq!(waiting[0].after, std::slice::from_ref(removed));
     for removal in changes.removals {
         registry.record(&removal.outcome(Done::RemovalFailed));
     }

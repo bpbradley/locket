@@ -4,9 +4,9 @@
 //! disk and the outputs already written, and plans the writes and removals
 //! that bring the outputs up to date. It never touches the disk itself.
 
-use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath, PhysicalPath};
+use crate::path::{AbsolutePath, CanonicalPath, PhysicalPath};
 use crate::secrets::SecretError;
-use crate::secrets::route::{Claim, Input, Routes};
+use crate::secrets::route::{Claim, Input, Placement, Routes};
 use crate::source::Survey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -18,15 +18,9 @@ pub(super) enum Published {
     Passthrough,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Holder {
-    claim: Claim,
-    dest: ConfinedPath,
-}
-
 #[derive(Debug)]
 struct Owner {
-    holder: Holder,
+    placement: Placement,
     /// The last confirmed write. Older than the source if a later write
     /// failed.
     published: Option<Published>,
@@ -38,74 +32,71 @@ struct Owner {
 struct Output {
     owner: Option<Owner>,
     /// A file published by a claim that lost the place, still to be removed.
-    leftover: Option<Holder>,
+    leftover: Option<Placement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Removal {
-    pub(super) place: PhysicalPath,
-    pub(super) claim: Claim,
-    pub(super) dest: ConfinedPath,
+    pub(super) placement: Placement,
     /// The directory that stays when the removal leaves it empty.
     pub(super) keep: AbsolutePath,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Materialization {
-    pub(super) place: PhysicalPath,
-    pub(super) claim: Claim,
-    pub(super) dest: ConfinedPath,
+    pub(super) placement: Placement,
     /// Removals that have to succeed first, because their file is in the
     /// way of this destination.
     pub(super) after: Vec<PhysicalPath>,
 }
 
-/// Where a rival's destination lies, seen from the contender's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Relation {
-    Same,
-    /// The rival's file is where the contender needs a directory.
-    Above,
-    /// The rival needs a directory where the contender's file would be.
-    Below,
-}
-
+/// What keeps a claim from its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Rival {
+pub(super) enum Blocker {
     Claim(Input),
     /// A directory binding, by the directory it reads. Its destination has
     /// to stay a directory even while nothing is beneath it.
     Tree(CanonicalPath),
 }
 
+/// Where the blocker's destination lies, seen from the blocked claim's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relation {
+    Same,
+    /// The blocker's file is where the blocked claim needs a directory.
+    Above,
+    /// The blocker needs a directory where the blocked claim's file would be.
+    Below,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Conflict {
-    pub(super) contender: Claim,
+    pub(super) blocked: Claim,
     pub(super) dest: AbsolutePath,
-    pub(super) rival: Rival,
+    pub(super) blocker: Blocker,
     pub(super) relation: Relation,
 }
 
 impl From<Conflict> for SecretError {
     fn from(conflict: Conflict) -> Self {
-        let contender = conflict.contender.input.to_string();
-        let rival = match conflict.rival {
-            Rival::Claim(input) => input.to_string(),
-            Rival::Tree(source) => source.display().to_string(),
+        let blocked = conflict.blocked.input.to_string();
+        let blocker = match conflict.blocker {
+            Blocker::Claim(input) => input.to_string(),
+            Blocker::Tree(source) => source.display().to_string(),
         };
         match conflict.relation {
             Relation::Same => Self::Collision {
-                first: rival,
-                second: contender,
+                first: blocker,
+                second: blocked,
                 dst: conflict.dest.into_inner(),
             },
             Relation::Above => Self::StructureConflict {
-                blocker: rival,
-                blocked: contender,
+                file: blocker,
+                directory: blocked,
             },
             Relation::Below => Self::StructureConflict {
-                blocker: contender,
-                blocked: rival,
+                file: blocked,
+                directory: blocker,
             },
         }
     }
@@ -133,16 +124,14 @@ pub(super) enum Done {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Outcome {
-    pub(super) place: PhysicalPath,
-    pub(super) claim: Claim,
+    pub(super) placement: Placement,
     pub(super) done: Done,
 }
 
 impl Removal {
     pub(super) fn outcome(self, done: Done) -> Outcome {
         Outcome {
-            place: self.place,
-            claim: self.claim,
+            placement: self.placement,
             done,
         }
     }
@@ -151,14 +140,14 @@ impl Removal {
 impl Materialization {
     pub(super) fn outcome(self, done: Done) -> Outcome {
         Outcome {
-            place: self.place,
-            claim: self.claim,
+            placement: self.placement,
             done,
         }
     }
 }
 
-type Contenders = BTreeMap<PhysicalPath, Vec<Holder>>;
+/// Every placement asked for, by the place it would be written.
+type Claims = BTreeMap<PhysicalPath, Vec<Placement>>;
 
 #[derive(Debug)]
 pub(super) struct Registry {
@@ -197,16 +186,16 @@ impl Registry {
         self.observed.retain(|known| !survey.rules_out(known));
 
         for file in survey.files() {
-            let claims = self.routes.select(file);
-            if claims.is_empty() {
+            let placements = self.routes.select(file);
+            if placements.is_empty() {
                 continue;
             }
-            for (claim, dest) in claims {
+            for placement in placements {
                 let owner = self
                     .outputs
-                    .get_mut(dest.place())
+                    .get_mut(placement.dest.place())
                     .and_then(|output| output.owner.as_mut())
-                    .filter(|owner| owner.holder.claim == claim);
+                    .filter(|owner| owner.placement == placement);
                 if let Some(owner) = owner {
                     owner.due = true;
                 }
@@ -216,12 +205,12 @@ impl Registry {
     }
 
     pub(super) fn claimed(&self) -> impl Iterator<Item = PhysicalPath> {
-        self.contenders().into_keys()
+        self.claims().into_keys()
     }
 
     /// The claims that could not publish if a plan were made now.
     pub(super) fn conflicts(&self) -> Vec<Conflict> {
-        self.judge(&self.contenders()).1
+        self.judge(&self.claims()).1
     }
 
     /// The files a removal has not managed to delete yet.
@@ -242,13 +231,14 @@ impl Registry {
 
     /// Settles who owns what and returns the operations that follow.
     pub(super) fn plan(&mut self) -> ChangeSet {
-        let contenders = self.contenders();
-        self.revoke(&contenders);
+        let claims = self.claims();
+        self.revoke(&claims);
 
-        let (granted, conflicts) = self.judge(&contenders);
-        for (place, holder) in granted {
-            self.outputs.entry(place).or_default().owner = Some(Owner {
-                holder,
+        let (granted, conflicts) = self.judge(&claims);
+        for placement in granted {
+            let output = self.outputs.entry(placement.dest.place().clone());
+            output.or_default().owner = Some(Owner {
+                placement,
                 published: None,
                 due: true,
             });
@@ -258,11 +248,11 @@ impl Registry {
 
         let blocked: BTreeSet<Claim> = conflicts
             .iter()
-            .map(|conflict| conflict.contender.clone())
+            .map(|conflict| conflict.blocked.clone())
             .collect();
         let conflicts = conflicts
             .into_iter()
-            .filter(|conflict| !self.blocked.contains(&conflict.contender))
+            .filter(|conflict| !self.blocked.contains(&conflict.blocked))
             .collect();
         self.blocked = blocked;
 
@@ -275,13 +265,14 @@ impl Registry {
 
     /// An outcome for a claim that no longer holds its place changes nothing.
     pub(super) fn record(&mut self, outcome: &Outcome) {
-        let Some(output) = self.outputs.get_mut(&outcome.place) else {
+        let Placement { claim, dest } = &outcome.placement;
+        let Some(output) = self.outputs.get_mut(dest.place()) else {
             return;
         };
         let owner = output
             .owner
             .as_mut()
-            .filter(|owner| owner.holder.claim == outcome.claim);
+            .filter(|owner| owner.placement.claim == *claim);
 
         match (outcome.done, owner) {
             (Done::Published(how), Some(owner)) => {
@@ -292,11 +283,9 @@ impl Registry {
             }
             (Done::Failed, Some(owner)) => owner.due = false,
             (Done::Removed, _) => {
-                output
-                    .leftover
-                    .take_if(|leftover| leftover.claim == outcome.claim);
+                output.leftover.take_if(|leftover| leftover.claim == *claim);
                 if output.owner.is_none() && output.leftover.is_none() {
-                    self.outputs.remove(&outcome.place);
+                    self.outputs.remove(dest.place());
                 }
             }
             (Done::Published(_) | Done::Failed, None)
@@ -304,37 +293,35 @@ impl Registry {
         }
     }
 
-    /// Every current claim, by the place it wants to write.
-    fn contenders(&self) -> Contenders {
+    fn claims(&self) -> Claims {
         let observed = self
             .observed
             .iter()
             .flat_map(|source| self.routes.select(source));
 
-        let mut contenders = Contenders::new();
-        for (claim, dest) in self.routes.standing().chain(observed) {
-            let (dest, place) = dest.into_parts();
-            contenders
-                .entry(place)
+        let mut claims = Claims::new();
+        for placement in self.routes.standing().chain(observed) {
+            claims
+                .entry(placement.dest.place().clone())
                 .or_default()
-                .push(Holder { claim, dest });
+                .push(placement);
         }
-        contenders
+        claims
     }
 
     /// Takes the place away from every owner that no longer claims it.
     /// What such an owner published becomes a leftover.
-    fn revoke(&mut self, contenders: &Contenders) {
+    fn revoke(&mut self, claims: &Claims) {
         for (place, output) in &mut self.outputs {
-            let claimed = |holder: &Holder| {
-                contenders
+            let claimed = |placement: &Placement| {
+                claims
                     .get(place)
-                    .is_some_and(|holders| holders.contains(holder))
+                    .is_some_and(|asked| asked.contains(placement))
             };
-            if let Some(owner) = output.owner.take_if(|owner| !claimed(&owner.holder))
+            if let Some(owner) = output.owner.take_if(|owner| !claimed(&owner.placement))
                 && owner.published.is_some()
             {
-                output.leftover = Some(owner.holder);
+                output.leftover = Some(owner.placement);
             }
         }
     }
@@ -342,86 +329,78 @@ impl Registry {
     /// Decides which claims without a place get one. A claim gets its
     /// place only when nothing else wants that place or any path through
     /// or beneath it. Owners are not judged again: they stay.
-    fn judge(&self, contenders: &Contenders) -> (Vec<(PhysicalPath, Holder)>, Vec<Conflict>) {
+    fn judge(&self, claims: &Claims) -> (Vec<Placement>, Vec<Conflict>) {
         let mut granted = Vec::new();
         let mut conflicts = Vec::new();
 
-        for (place, holders) in contenders {
+        for (place, asked) in claims {
             let owner = self.owner(place.as_path());
-            for holder in holders.iter().filter(|holder| owner != Some(*holder)) {
-                match self.rival(contenders, place, holder) {
-                    Some((rival, relation)) => conflicts.push(Conflict {
-                        contender: holder.claim.clone(),
-                        dest: holder.dest.path().clone(),
-                        rival,
+            for placement in asked.iter().filter(|asked| owner != Some(*asked)) {
+                match self.blocker(claims, placement) {
+                    Some((blocker, relation)) => conflicts.push(Conflict {
+                        blocked: placement.claim.clone(),
+                        dest: placement.dest.path().clone(),
+                        blocker,
                         relation,
                     }),
-                    None => granted.push((place.clone(), holder.clone())),
+                    None => granted.push(placement.clone()),
                 }
             }
         }
         (granted, conflicts)
     }
 
-    fn owner(&self, place: &Path) -> Option<&Holder> {
+    fn owner(&self, place: &Path) -> Option<&Placement> {
         self.outputs
             .get(place)
             .and_then(|output| output.owner.as_ref())
-            .map(|owner| &owner.holder)
+            .map(|owner| &owner.placement)
     }
 
-    fn rival(
-        &self,
-        contenders: &Contenders,
-        place: &PhysicalPath,
-        holder: &Holder,
-    ) -> Option<(Rival, Relation)> {
-        let claimant = |holder: &Holder| Rival::Claim(holder.claim.input.clone());
+    fn blocker(&self, claims: &Claims, placement: &Placement) -> Option<(Blocker, Relation)> {
+        let place = placement.dest.place();
+        let claimant = |other: &Placement| Blocker::Claim(other.claim.input.clone());
         // Whoever is at a place: the owner, or failing that any claim other
         // than the one being judged.
         let occupant = |at: &Path| {
             let other = || {
-                contenders
+                claims
                     .get(at)
-                    .and_then(|holders| holders.iter().find(|other| *other != holder))
+                    .and_then(|asked| asked.iter().find(|other| *other != placement))
             };
             self.owner(at).or_else(other).map(claimant)
         };
 
-        if let Some(rival) = occupant(place.as_path()) {
-            return Some((rival, Relation::Same));
+        if let Some(blocker) = occupant(place.as_path()) {
+            return Some((blocker, Relation::Same));
         }
-        if let Some(rival) = place.as_path().ancestors().skip(1).find_map(occupant) {
-            return Some((rival, Relation::Above));
+        if let Some(blocker) = place.as_path().ancestors().skip(1).find_map(occupant) {
+            return Some((blocker, Relation::Above));
         }
 
         let filled = || {
             self.directories
                 .get(place.as_path())
                 .or_else(|| beneath(&self.directories, place))
-                .map(|source| Rival::Tree(source.clone()))
+                .map(|source| Blocker::Tree(source.clone()))
         };
         let claimed = || {
-            beneath(contenders, place)
-                .and_then(|holders| holders.first())
+            beneath(claims, place)
+                .and_then(|asked| asked.first())
                 .map(claimant)
         };
         claimed()
             .or_else(filled)
-            .map(|rival| (rival, Relation::Below))
+            .map(|blocker| (blocker, Relation::Below))
     }
 
     fn removals(&self) -> Vec<Removal> {
         self.outputs
-            .iter()
-            .filter_map(|(place, output)| {
-                let leftover = output.leftover.as_ref()?;
-                Some(Removal {
-                    place: place.clone(),
-                    claim: leftover.claim.clone(),
-                    dest: leftover.dest.clone(),
-                    keep: self.routes.keep(leftover.claim.route),
-                })
+            .values()
+            .filter_map(|output| output.leftover.as_ref())
+            .map(|leftover| Removal {
+                placement: leftover.clone(),
+                keep: self.routes.keep(leftover.claim.route),
             })
             .collect()
     }
@@ -445,12 +424,10 @@ impl Registry {
                 .map(|leftover| (*leftover).clone())
                 .collect();
             by_input
-                .entry(owner.holder.claim.input.clone())
+                .entry(owner.placement.claim.input.clone())
                 .or_default()
                 .push(Materialization {
-                    place: place.clone(),
-                    claim: owner.holder.claim.clone(),
-                    dest: owner.holder.dest.clone(),
+                    placement: owner.placement.clone(),
                     after,
                 });
         }
