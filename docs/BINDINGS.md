@@ -50,9 +50,9 @@ The destination is a POSIX environment variable name. Directory sources are not 
 | `KEY=@/path/key.pem` | variable set to the resolved contents of the file |
 | `@/path/.env` | dotenv file: each entry becomes an environment variable |
 
-`--env-file /path/.env` is shorthand for `@/path/.env`.
+`--env-file /path/.env` also reads a dotenv file.
 
-When a variable is set more than once, dotenv files apply first and named bindings (`KEY=...`) apply after them. Within each group the later one wins, where the order is configuration files, then environment variables, then flags as written.
+When a variable is set more than once, the last input applied wins. `--env-file` files apply first, then dotenv files given as `@/path/.env`, then named bindings (`KEY=...`). Within each of these, configuration files apply before flags, and flags apply as written.
 
 ## Examples
 

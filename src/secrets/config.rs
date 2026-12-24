@@ -1,5 +1,5 @@
 use crate::binding::FileSecret;
-use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags};
+use crate::config::list::{self, RecordParser, Records};
 use crate::path::AbsolutePath;
 use crate::secrets::MemSize;
 use crate::write::{FileWriter, FileWriterArgs};
@@ -76,38 +76,9 @@ impl std::fmt::Display for InjectFailurePolicy {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, LayeredConfig)]
+#[derive(Args, Debug, Clone, Default, Deserialize, Serialize, LayeredConfig)]
 #[serde(rename_all = "kebab-case")]
 pub struct SecretList {
-    #[serde(
-        alias = "secret",
-        deserialize_with = "crate::binding::bindings",
-        default
-    )]
-    #[locket(docs = "
-        TOML syntax supports string list, table, or structured forms:
-        List form (CLI syntax):
-        secrets = [\"db_password={{..}}\", \"app/=@/templates/app/\"]
-
-        Table form:
-        [secrets]
-        db_password = \"{{..}}\"
-        \"db/db_password\" = \"{{..}}\"
-
-        Structured form:
-        [[secrets]]
-        dst = \"db/db_password\"
-        template = \"{{..}}\"
-
-        [[secrets]]
-        dst = \"/run/secrets/app/\"
-        file = \"/templates/app\"
-    ")]
-    pub secrets: Vec<FileSecret>,
-}
-
-#[derive(Args)]
-pub(crate) struct SecretFlags {
     /// Secret bindings in the form `[DEST=]SOURCE`
     ///
     /// Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory
@@ -135,24 +106,37 @@ pub(crate) struct SecretFlags {
         value_parser = RecordParser::new(str::parse::<FileSecret>),
         action = clap::ArgAction::Append,
     )]
+    #[serde(
+        alias = "secret",
+        default,
+        serialize_with = "list::flat",
+        deserialize_with = "list::bindings"
+    )]
+    #[locket(docs = "
+        TOML syntax supports string list, table, or structured forms:
+        List form (CLI syntax):
+        secrets = [\"db_password={{..}}\", \"app/=@/templates/app/\"]
+
+        Table form:
+        [secrets]
+        db_password = \"{{..}}\"
+        \"db/db_password\" = \"{{..}}\"
+
+        Structured form:
+        [[secrets]]
+        dst = \"db/db_password\"
+        template = \"{{..}}\"
+
+        [[secrets]]
+        dst = \"/run/secrets/app/\"
+        file = \"/templates/app\"
+    ")]
     secrets: Vec<Records<FileSecret>>,
 }
 
-impl FromFlags for SecretList {
-    type Flags = SecretFlags;
-
-    fn from_flags(flags: SecretFlags, _: &clap::ArgMatches) -> Self {
-        Self {
-            secrets: Records::flatten(flags.secrets),
-        }
-    }
-}
-
-args_from_flags!(SecretList);
-
 impl From<SecretList> for Vec<FileSecret> {
     fn from(list: SecretList) -> Self {
-        list.secrets
+        Records::flatten(list.secrets)
     }
 }
 

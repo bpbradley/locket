@@ -1,5 +1,5 @@
 use crate::binding::{EnvSecret, parse_env_file};
-use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags, interleave};
+use crate::config::list::{RecordParser, Records};
 use crate::logging::LogLevel;
 use crate::provider::ProviderArgs;
 use clap::{Args, Subcommand};
@@ -14,17 +14,9 @@ pub struct ComposeArgs {
     pub cmd: ComposeCommand,
 }
 
-#[derive(Debug, Clone)]
-pub struct ComposeEnv(Vec<EnvSecret>);
-
-impl From<ComposeEnv> for Vec<EnvSecret> {
-    fn from(env: ComposeEnv) -> Self {
-        env.0
-    }
-}
-
-#[derive(Args)]
-pub(crate) struct ComposeEnvFlags {
+/// Env files apply before env entries, wherever each was given.
+#[derive(Args, Debug, Clone)]
+pub struct ComposeEnv {
     /// Files containing environment variables which may contain secret references
     #[arg(
         long,
@@ -52,18 +44,11 @@ pub(crate) struct ComposeEnvFlags {
     env: Vec<Records<EnvSecret>>,
 }
 
-impl FromFlags for ComposeEnv {
-    type Flags = ComposeEnvFlags;
-
-    fn from_flags(flags: ComposeEnvFlags, matches: &clap::ArgMatches) -> Self {
-        Self(interleave(
-            matches,
-            [("env_file", flags.env_file), ("env", flags.env)],
-        ))
+impl From<ComposeEnv> for Vec<EnvSecret> {
+    fn from(env: ComposeEnv) -> Self {
+        Records::flatten(env.env_file.into_iter().chain(env.env))
     }
 }
-
-args_from_flags!(ComposeEnv);
 
 #[derive(Args, Debug)]
 pub struct UpArgs {

@@ -7,8 +7,8 @@ use super::*;
 fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
     type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a [&'a str]);
 
-    let cases: [Case; 7] = [
-        // Command-line occurrences keep the order they were written in.
+    let cases: [Case; 5] = [
+        // Env files come before env entries, however they were written.
         (
             &[
                 "--env-file",
@@ -21,17 +21,13 @@ fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
                 "K=v",
             ],
             &[],
-            &["@a", "@b", "@c", "K=v"],
+            &["@a", "@c", "@b", "K=v"],
         ),
-        // Between the two variables, files come first.
         (
             &[],
             &[("LOCKET_ENV", "@c\nK=v"), ("LOCKET_ENV_FILE", "a\nb\n")],
             &["@a", "@b", "@c", "K=v"],
         ),
-        // The environment applies before the command line.
-        (&["-e", "@b"], &[("LOCKET_ENV_FILE", "a")], &["@a", "@b"]),
-        (&["--env-file", "b"], &[("LOCKET_ENV", "@a")], &["@a", "@b"]),
         // A flag written out replaces its own variable, not the other one.
         (
             &["-e", "@b"],
@@ -69,7 +65,7 @@ fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
 
 #[cfg(feature = "exec")]
 #[test]
-fn exec_configuration_keys_feed_the_same_ordered_list() {
+fn exec_configuration_keys_and_flags_feed_the_same_lists() {
     let fx = Fixture::new();
     let forms = [
         "env-file = \"a\"\nenv = [\"K=v\"]\n",
@@ -121,7 +117,8 @@ async fn named_bindings_beat_dotenv_files_and_later_inputs_beat_earlier_ones() {
     for name in ["a", "b", "c"] {
         fx.write(name, format!("FOO={name}\n"));
     }
-    let cases: [Case; 6] = [
+    let cases: [Case; 4] = [
+        // A dotenv file given as an env entry applies after every env file.
         (
             &[
                 "--env-file",
@@ -132,22 +129,12 @@ async fn named_bindings_beat_dotenv_files_and_later_inputs_beat_earlier_ones() {
                 "{root}/c",
             ],
             &[],
-            "c",
-        ),
-        (
-            &["-e", "@{root}/b"],
-            &[("LOCKET_ENV_FILE", "{root}/a")],
             "b",
         ),
         (
             &["--env-file", "{root}/b"],
             &[("LOCKET_ENV", "@{root}/a")],
-            "b",
-        ),
-        (
-            &[],
-            &[("LOCKET_ENV_FILE", "{root}/a"), ("LOCKET_ENV", "@{root}/b")],
-            "b",
+            "a",
         ),
         (&["-e", "FOO=named", "--env-file", "{root}/a"], &[], "named"),
         (
@@ -199,15 +186,12 @@ async fn named_bindings_beat_dotenv_files_and_later_inputs_beat_earlier_ones() {
     .unwrap();
     assert_eq!(foo(overridden.env).await, "override");
 
-    // Layers apply in order, and inside a layer files come before `env`.
+    // Files come before `env` across configuration layers as well.
     let first = fx.write(
         "first.toml",
         fx.expand("env-files = [\"{root}/c\"]\nenv = [\"@{root}/b\"]\n"),
     );
-    let second = fx.write(
-        "second.toml",
-        fx.expand("env-file = \"{root}/c\"\n[exec]\nenv = [\"@{root}/a\"]\n"),
-    );
+    let second = fx.write("second.toml", fx.expand("env-file = \"{root}/a\"\n"));
     let one_layer = exec(&["--config", &first.to_string_lossy(), "--", "true"], &[]).unwrap();
     assert_eq!(foo(one_layer.env).await, "b");
     let two_layers = exec(
@@ -222,5 +206,5 @@ async fn named_bindings_beat_dotenv_files_and_later_inputs_beat_earlier_ones() {
         &[],
     )
     .unwrap();
-    assert_eq!(foo(two_layers.env).await, "a");
+    assert_eq!(foo(two_layers.env).await, "b");
 }

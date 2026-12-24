@@ -1,6 +1,6 @@
 use super::types::MountFlags;
 use crate::binding::{FileSecret, VolumeSecret};
-use crate::config::list::{FromFlags, RecordParser, Records, args_from_flags};
+use crate::config::list::{self, RecordParser, Records};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::ProviderArgs;
@@ -58,19 +58,9 @@ pub struct MountOptions {
     pub flags: Option<MountFlags>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
 #[serde(rename_all = "kebab-case")]
 pub struct VolumeSecretList {
-    #[serde(
-        default,
-        deserialize_with = "crate::binding::bindings",
-        alias = "secret"
-    )]
-    pub secrets: Vec<VolumeSecret>,
-}
-
-#[derive(Args)]
-pub(crate) struct VolumeSecretFlags {
     /// Default secrets to mount into the volume
     ///
     /// These will typically be specified in driver_opts for volume.
@@ -91,24 +81,18 @@ pub(crate) struct VolumeSecretFlags {
         value_parser = RecordParser::new(str::parse::<VolumeSecret>),
         action = clap::ArgAction::Append,
     )]
+    #[serde(
+        alias = "secret",
+        default,
+        serialize_with = "list::flat",
+        deserialize_with = "list::bindings"
+    )]
     secrets: Vec<Records<VolumeSecret>>,
 }
 
-impl FromFlags for VolumeSecretList {
-    type Flags = VolumeSecretFlags;
-
-    fn from_flags(flags: VolumeSecretFlags, _: &clap::ArgMatches) -> Self {
-        Self {
-            secrets: Records::flatten(flags.secrets),
-        }
-    }
-}
-
-args_from_flags!(VolumeSecretList);
-
 impl From<VolumeSecretList> for Vec<VolumeSecret> {
     fn from(list: VolumeSecretList) -> Self {
-        list.secrets
+        Records::flatten(list.secrets)
     }
 }
 

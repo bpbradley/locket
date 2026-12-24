@@ -1,50 +1,50 @@
-//! List-valued options for clap
+//! List-valued options
 //!
 //! A command-line value is one record. An environment variable has one
-//! record per line. Everything after clap gets flat lists.
+//! record per line. A configuration key holds a whole list. An option keeps
+//! these as groups of [`Records`] and flattens them for its configuration.
 
-use crate::binding::BindingError;
+use crate::binding::{BindingError, Dest, Secret};
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, Command};
+use serde::{Deserializer, Serialize, Serializer};
 use std::ffi::OsStr;
 use std::fmt;
 
-/// The records of one flag occurrence, or of its environment variable.
+/// The records of one flag occurrence, of an environment variable, or of a
+/// configuration key.
 #[derive(Debug, Clone)]
 pub(crate) struct Records<T>(Vec<T>);
 
 impl<T> Records<T> {
-    pub(crate) fn flatten(groups: Vec<Self>) -> Vec<T> {
+    pub(crate) fn flatten(groups: impl IntoIterator<Item = Self>) -> Vec<T> {
         groups.into_iter().flat_map(|group| group.0).collect()
     }
 }
 
-/// Environment values come first, in the order given here, then
-/// command-line occurrences in the order written. Clap indexes an
-/// environment value after every command-line value, so indices are
-/// compared only among command-line occurrences.
-#[cfg(any(feature = "exec", feature = "compose"))]
-pub(crate) fn interleave<T, const N: usize>(
-    matches: &ArgMatches,
-    flags: [(&str, Vec<Records<T>>); N],
-) -> Vec<T> {
-    let mut from_environment = Vec::new();
-    let mut from_command_line = Vec::new();
+/// Writes the groups of an option as one list.
+pub(crate) fn flat<T: Serialize, S: Serializer>(
+    groups: &[Records<T>],
+    to: S,
+) -> Result<S::Ok, S::Error> {
+    to.collect_seq(groups.iter().flat_map(|group| &group.0))
+}
 
-    for (id, groups) in flags {
-        if matches.value_source(id) == Some(ValueSource::CommandLine) {
-            let positions = matches.indices_of(id).into_iter().flatten();
-            from_command_line.extend(positions.zip(groups));
-        } else {
-            from_environment.extend(groups);
-        }
-    }
-    from_command_line.sort_by_key(|(position, _)| *position);
+/// Reads a configuration key that holds bindings.
+pub(crate) fn bindings<'de, De: Deserializer<'de>, D: Dest>(
+    from: De,
+) -> Result<Vec<Records<Secret<D>>>, De::Error> {
+    crate::binding::bindings(from).map(|records| vec![Records(records)])
+}
 
-    let written = from_command_line.into_iter().map(|(_, group)| group);
-    Records::flatten(from_environment.into_iter().chain(written).collect())
+/// Reads a configuration key that holds dotenv file paths.
+#[cfg(feature = "exec")]
+pub(crate) fn env_files<'de, De: Deserializer<'de>>(
+    from: De,
+) -> Result<Vec<Records<crate::binding::EnvSecret>>, De::Error> {
+    crate::binding::env_files(from).map(|records| vec![Records(records)])
 }
 
 /// Only an environment list is split, on LF or CRLF. A command-line value
@@ -111,46 +111,3 @@ impl<T: Clone + Send + Sync + 'static> TypedValueParser for RecordParser<T> {
             .map(Records)
     }
 }
-
-/// An option that clap reads through a separate flag declaration.
-pub(crate) trait FromFlags: Sized {
-    type Flags: clap::Args;
-
-    fn from_flags(flags: Self::Flags, matches: &ArgMatches) -> Self;
-}
-
-/// Implements the clap traits for a [`FromFlags`] option.
-macro_rules! args_from_flags {
-    ($option:ty) => {
-        impl clap::FromArgMatches for $option {
-            fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-                type Flags = <$option as $crate::config::list::FromFlags>::Flags;
-                let flags = <Flags as clap::FromArgMatches>::from_arg_matches(matches)?;
-                Ok(<$option as $crate::config::list::FromFlags>::from_flags(
-                    flags, matches,
-                ))
-            }
-
-            fn update_from_arg_matches(
-                &mut self,
-                matches: &clap::ArgMatches,
-            ) -> Result<(), clap::Error> {
-                *self = <Self as clap::FromArgMatches>::from_arg_matches(matches)?;
-                Ok(())
-            }
-        }
-
-        impl clap::Args for $option {
-            fn augment_args(cmd: clap::Command) -> clap::Command {
-                <<$option as $crate::config::list::FromFlags>::Flags as clap::Args>::augment_args(
-                    cmd,
-                )
-            }
-
-            fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
-                <<$option as $crate::config::list::FromFlags>::Flags as clap::Args>::augment_args_for_update(cmd)
-            }
-        }
-    };
-}
-pub(crate) use args_from_flags;
