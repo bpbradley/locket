@@ -71,6 +71,7 @@ impl<H: EventHandler> FsWatcher<H> {
     /// 2. Buffer incoming events.
     /// 3. Wait for the `debounce` duration to pass without new events.
     /// 4. Flush the coalesced events to `handler.handle()`.
+    /// 5. Call `handler.retry()` whenever the time it asked for has come.
     ///
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
@@ -95,6 +96,7 @@ impl<H: EventHandler> FsWatcher<H> {
         loop {
             debug!("waiting for fs event");
             let exit = self.handler.wait();
+            let retry = reached(self.handler.retry_at());
 
             let event = tokio::select! {
                 res = exit => {
@@ -115,6 +117,10 @@ impl<H: EventHandler> FsWatcher<H> {
                         }
                         None => return Err(WatchError::Disconnected),
                     }
+                }
+                () = retry => {
+                    self.handler.retry().await?;
+                    continue;
                 }
             };
 
@@ -210,6 +216,14 @@ impl<H: EventHandler> FsWatcher<H> {
     }
 }
 
+/// Never completes without a deadline.
+async fn reached(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Translates one report of the monitor. Reports about metadata and access
 /// say nothing about content and are dropped.
 fn fs_events(event: &Event) -> Vec<FsEvent> {
@@ -302,8 +316,69 @@ impl Default for DebounceDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{Changes, HandlerError, StoppableHandler, Watches};
     use crate::path::AbsolutePath;
+    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use notify::event::{CreateKind, Flag, MetadataKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    /// Asks to be called back twice in quick succession, then stops the
+    /// loop while its third call is an hour away.
+    struct CalledBack {
+        calls: Arc<AtomicUsize>,
+        stop: CancellationToken,
+    }
+
+    #[async_trait]
+    impl EventHandler for CalledBack {
+        fn watches(&self) -> Watches {
+            Watches::default()
+        }
+
+        async fn handle(&mut self, _: &Changes) -> Result<(), HandlerError> {
+            Ok(())
+        }
+
+        fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn retry_at(&self) -> Option<Instant> {
+            let wait = if self.calls.load(Ordering::SeqCst) < 2 {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_secs(3600)
+            };
+            Some(Instant::now() + wait)
+        }
+
+        async fn retry(&mut self) -> Result<(), HandlerError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.stop.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_is_called_back_when_it_asks_and_can_be_stopped_while_it_waits() {
+        let (calls, stop) = (Arc::new(AtomicUsize::new(0)), CancellationToken::new());
+        let handler = CalledBack {
+            calls: calls.clone(),
+            stop: stop.clone(),
+        };
+        let watcher = FsWatcher::new(Duration::ZERO, StoppableHandler::new(handler, stop));
+
+        let stopped = time::timeout(Duration::from_secs(5), watcher.run())
+            .await
+            .expect("an hour's wait does not hold up the stop");
+
+        assert!(stopped.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     fn report(kind: EventKind, paths: &[&str]) -> Event {
         paths

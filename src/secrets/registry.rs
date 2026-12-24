@@ -234,6 +234,14 @@ impl Registry {
         self.judge(&self.contenders()).1
     }
 
+    /// The files a removal has not managed to delete yet.
+    pub(super) fn leftovers(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.outputs
+            .values()
+            .filter_map(|output| output.leftover.as_ref())
+            .map(|leftover| leftover.dest.path())
+    }
+
     /// Marks every owned destination to be written again.
     pub(super) fn renew(&mut self) {
         self.outputs

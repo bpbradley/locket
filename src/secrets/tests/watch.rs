@@ -1,6 +1,7 @@
 //! Batches of filesystem changes handled after startup.
 
 use super::*;
+use crate::secrets::manager::REMOVAL_RETRIES;
 use crate::testing::wait_for_content;
 use crate::watch::FsWatcher;
 use std::time::Duration;
@@ -144,4 +145,58 @@ async fn lost_events_are_made_up_for_by_looking_at_every_source() {
             ("key", "admin")
         ])
     );
+}
+
+#[tokio::test]
+async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source_to_change() {
+    let fx = Fixture::new();
+    let first = fx.template("app/first", "{{ test:user }}");
+    let second = fx.template("app/second", "{{ test:pass }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["app/=@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+    assert_eq!(manager.retry_at(), None);
+
+    // No removal passes a link, so one in place of the output directory
+    // makes every removal fail.
+    let (dir, aside) = (fx.out().join("app"), fx.root().join("aside"));
+    let block = || {
+        std::fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &dir).unwrap();
+    };
+    let clear = || {
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
+    };
+
+    // A failure that passes. The next attempt needs no event.
+    block();
+    std::fs::remove_file(&first).unwrap();
+    manager.handle(&touched([&first])).await.unwrap();
+    assert!(manager.retry_at().is_some());
+    clear();
+    manager.retry().await.unwrap();
+    assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
+    assert_eq!(manager.retry_at(), None);
+
+    // A failure that stays. The attempts run out.
+    block();
+    std::fs::remove_file(&second).unwrap();
+    manager.handle(&touched([&second])).await.unwrap();
+    let mut attempts = 0;
+    while manager.retry_at().is_some() {
+        manager.retry().await.unwrap();
+        attempts += 1;
+    }
+    assert_eq!(attempts, REMOVAL_RETRIES.len());
+    clear();
+    assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
+
+    // The file is still known to be in the way. When its source returns,
+    // the new content replaces it, and no late attempt removes that.
+    std::fs::write(&second, "returned").unwrap();
+    manager.handle(&touched([&second])).await.unwrap();
+    manager.retry().await.unwrap();
+    assert_eq!(fx.outputs(), tree([("app/second", "returned")]));
+    assert_eq!(manager.retry_at(), None);
 }

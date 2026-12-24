@@ -16,7 +16,9 @@ use crate::secrets::route::{Destination, Origin, Routes};
 use crate::source::Survey;
 use async_trait::async_trait;
 use std::sync::Arc;
-use tracing::warn;
+use std::time::Duration;
+use tokio::time::Instant;
+use tracing::{error, warn};
 
 /// Building a plan reads the configured sources but needs no provider and
 /// writes nothing.
@@ -113,12 +115,50 @@ fn sources(routes: &Routes) -> Vec<AbsolutePath> {
         .collect()
 }
 
+/// How long to wait before each further attempt at a removal that failed.
+/// Once they are used up, the file stays until one of the sources changes.
+pub(super) const REMOVAL_RETRIES: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+];
+
+/// Spaces out the further attempts at removals that failed. They run on a
+/// timer, because nothing may happen on disk to prompt another look.
+#[derive(Debug, Default)]
+struct Backoff {
+    spent: usize,
+    due: Option<Instant>,
+}
+
+impl Backoff {
+    /// Keeps an attempt that is already scheduled.
+    fn schedule(&mut self) {
+        if self.due.is_none() {
+            self.due = REMOVAL_RETRIES
+                .get(self.spent)
+                .map(|delay| Instant::now() + *delay);
+        }
+    }
+
+    fn spend(&mut self) {
+        self.due = None;
+        self.spent += 1;
+    }
+
+    fn exhausted(&self) -> bool {
+        self.due.is_none() && self.spent >= REMOVAL_RETRIES.len()
+    }
+}
+
 /// Keeps the outputs of a configuration in line with its sources: the
 /// registry plans, the executor carries out, the registry records.
 pub struct SecretFileManager {
     config: SecretManagerConfig,
     registry: Registry,
     executor: Executor,
+    backoff: Backoff,
 }
 
 impl SecretFileManager {
@@ -140,6 +180,7 @@ impl SecretFileManager {
             config: plan.config,
             registry: plan.registry,
             executor,
+            backoff: Backoff::default(),
         }
     }
 
@@ -169,6 +210,12 @@ impl SecretFileManager {
         let report = self.executor.run(changes, on_failure).await;
         for outcome in &report.outcomes {
             self.registry.record(outcome);
+        }
+
+        if self.registry.leftovers().next().is_some() {
+            self.backoff.schedule();
+        } else {
+            self.backoff = Backoff::default();
         }
         report.failure.map_or(Ok(()), Err)
     }
@@ -210,10 +257,15 @@ impl EventHandler for SecretFileManager {
             self.sources()
         } else {
             let routes = self.registry.routes();
-            changes
+            let affected: Vec<AbsolutePath> = changes
                 .touched()
                 .flat_map(|path| routes.affected_by(path.clone()))
-                .collect()
+                .collect();
+            // A watched directory also reports files that no route reads.
+            if affected.is_empty() {
+                return Ok(());
+            }
+            affected
         };
 
         let surveys = tokio::task::spawn_blocking(move || {
@@ -237,6 +289,26 @@ impl EventHandler for SecretFileManager {
 
         // Failures are logged as they happen. None of them ends the watch.
         let _ = self.reconcile(OnFailure::Continue).await;
+        Ok(())
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.backoff.due
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.backoff.spend();
+        let _ = self.reconcile(OnFailure::Continue).await;
+
+        if self.backoff.exhausted() {
+            for path in self.registry.leftovers() {
+                error!(
+                    ?path,
+                    attempts = REMOVAL_RETRIES.len(),
+                    "could not remove an output; it stays until one of the sources changes"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ use crate::{
     watch::FsWatcher,
 };
 use futures::future::BoxFuture;
+use tokio::time::Instant;
 use tracing::{debug, info};
 
 pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
@@ -101,6 +102,14 @@ impl EventHandler for ExecOrchestrator {
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
         // Lifecycle is dictated by the child process, not the files.
         self.process.wait()
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.files.retry_at()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.files.retry().await
     }
 
     async fn cleanup(&mut self) {

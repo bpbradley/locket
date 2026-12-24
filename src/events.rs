@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitStatus;
 use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -106,6 +107,18 @@ pub trait EventHandler: Send + Sync {
         })
     }
 
+    /// When the handler wants [`EventHandler::retry`] called, even if
+    /// nothing changes on disk until then.
+    fn retry_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Takes up work an earlier call left unfinished. The event loop waits
+    /// for [`EventHandler::retry_at`] itself, so this never has to sleep.
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        Ok(())
+    }
+
     /// Performs teardown and resource release.
     ///
     /// This hook allows the reactor to perform graceful shutdown operations (e.g.,
@@ -148,6 +161,14 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
                 }
             }
         })
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.inner.retry_at()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.inner.retry().await
     }
 
     async fn cleanup(&mut self) {
