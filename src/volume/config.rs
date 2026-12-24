@@ -120,7 +120,7 @@ pub struct VolumeArgs {
 
     /// Default policy for handling failures when errors are encountered
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_INJECT_POLICY", value_enum)]
-    #[locket(default = InjectFailurePolicy::Passthrough)]
+    #[locket(default = InjectFailurePolicy::default())]
     pub inject_failure_policy: Option<InjectFailurePolicy>,
 
     /// Default maximum size of individual secret files

@@ -59,9 +59,9 @@ impl SecretManagerConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum InjectFailurePolicy {
     /// Failures are treated as errors and will abort the process
+    #[default]
     Error,
     /// If the provider cannot resolve a secret, write its source to the destination unresolved. Any other failure is an error
-    #[default]
     Passthrough,
     /// On failure, ignore the secret and log a warning
     Ignore,
@@ -155,7 +155,7 @@ pub struct SecretManagerArgs {
 
     /// Policy for handling injection failures
     #[arg(long, env = "INJECT_POLICY", value_enum)]
-    #[locket(default = InjectFailurePolicy::Passthrough)]
+    #[locket(default = InjectFailurePolicy::default())]
     pub inject_failure_policy: Option<InjectFailurePolicy>,
 
     /// Maximum allowable size for a template file. Files larger than this will be rejected.
