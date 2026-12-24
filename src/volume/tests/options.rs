@@ -125,3 +125,28 @@ async fn volume_settings_reach_the_mount_and_the_injection() {
     );
     assert_eq!(host.mounter.capacity(), Some(MemSize::from_mb(2)));
 }
+
+#[tokio::test]
+async fn unusable_saved_state_is_set_aside_and_never_overwritten() {
+    let host = Host::new();
+    host.fx.write("state/state.json", "[{ not json");
+    let registry = host.start().await;
+
+    assert!(listed(&registry).await.is_empty());
+    registry
+        .create(name("app"), DockerOptions::new())
+        .await
+        .unwrap();
+
+    let state = host.fx.root().join("state");
+    let aside: Vec<_> = std::fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("state.json.corrupt-"))
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "[{ not json");
+
+    drop(registry);
+    assert_eq!(listed(&host.start().await).await, ["app"]);
+}

@@ -7,6 +7,7 @@ use super::{
     error::PluginError,
     mount::{Mounter, TmpfsMounter},
     providers::{ProviderSource, SharedProviders},
+    state::{StateFile, VolumeRecord},
     types::{DockerOptions, MountId, VolumeName},
 };
 use crate::{
@@ -18,32 +19,17 @@ use crate::{
     watch::FsWatcher,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
-
-/// The persisted identity of a volume. Driver options are kept exactly as
-/// Docker supplied them, so options the current parser rejects survive a
-/// restart and the volume can still be listed, retried and removed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct VolumeRecord {
-    name: VolumeName,
-    created_at: DateTime<Utc>,
-    options: DockerOptions,
-    /// The mounts Docker has not released yet. Saved so that a restart
-    /// neither cuts off a container nor keeps a mount that nobody uses.
-    #[serde(default)]
-    consumers: BTreeSet<MountId>,
-}
 
 struct WatcherHandle {
     task: JoinHandle<()>,
@@ -86,14 +72,12 @@ impl Volume {
 }
 
 pub struct VolumeRegistry {
-    state_file: AbsolutePath,
+    state: StateFile,
     runtime_dir: CanonicalPath,
     defaults: VolumeArgs,
     mounter: Arc<dyn Mounter>,
     providers: Arc<dyn ProviderSource>,
     volumes: RwLock<HashMap<VolumeName, Arc<RwLock<Volume>>>>,
-    /// Held while the state file is written, so that saves never interleave.
-    saving: Mutex<()>,
 }
 
 impl VolumeRegistry {
@@ -124,15 +108,14 @@ impl VolumeRegistry {
         }
 
         let registry = Self {
-            state_file: state_dir.join("state.json"),
+            state: StateFile::in_dir(&state_dir),
             runtime_dir: runtime_dir.canonicalize()?,
             defaults,
             mounter,
             providers,
             volumes: RwLock::new(HashMap::new()),
-            saving: Mutex::new(()),
         };
-        registry.load().await;
+        registry.load().await?;
         Ok(registry)
     }
 
@@ -182,26 +165,10 @@ impl VolumeRegistry {
             .map_err(|e| PluginError::Internal(format!("Join error: {e}")))
     }
 
-    async fn saved_records(&self) -> Vec<VolumeRecord> {
-        let data = match tokio::fs::read_to_string(&self.state_file).await {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(e) => {
-                error!(path=?self.state_file, "Failed to read saved volumes: {}", e);
-                return Vec::new();
-            }
-        };
-
-        serde_json::from_str(&data).unwrap_or_else(|e| {
-            error!(path=?self.state_file, "Failed to parse saved volumes: {}", e);
-            Vec::new()
-        })
-    }
-
-    async fn load(&self) {
+    async fn load(&self) -> std::io::Result<()> {
         let mut volumes = self.volumes.write().await;
 
-        for record in self.saved_records().await {
+        for record in self.state.load().await? {
             let mut volume = Volume {
                 mountpoint: self.mountpoint(&record.name),
                 record,
@@ -237,10 +204,11 @@ impl VolumeRegistry {
 
             volumes.insert(name.clone(), Arc::new(RwLock::new(volume)));
         }
+        Ok(())
     }
 
     async fn persist(&self) -> Result<(), PluginError> {
-        let _saving = self.saving.lock().await;
+        let save = self.state.save().await;
         let lock = self.volumes.read().await;
         let mut list = Vec::with_capacity(lock.len());
         for v in lock.values() {
@@ -248,12 +216,7 @@ impl VolumeRegistry {
         }
         drop(lock);
 
-        let json = serde_json::to_string_pretty(&list).map_err(PluginError::Json)?;
-
-        let tmp = self.state_file.with_extension("tmp");
-        tokio::fs::write(&tmp, json).await?;
-        tokio::fs::rename(&tmp, &self.state_file).await?;
-        Ok(())
+        save.write(&list).await
     }
 
     async fn find(&self, name: &VolumeName) -> Result<Arc<RwLock<Volume>>, PluginError> {

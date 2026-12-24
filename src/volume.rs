@@ -13,6 +13,7 @@ mod mount;
 mod providers;
 pub mod registry;
 pub mod service;
+mod state;
 #[cfg(test)]
 mod tests;
 pub mod types;
