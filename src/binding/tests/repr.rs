@@ -146,7 +146,7 @@ fn errors_never_quote_a_value() {
         r#"{"secrets": [{"dst": "a", "template": "s3cr3t", "file": "/tpl/a"}]}"#,
         r#"{"secrets": [{"dst": "dir/", "template": "s3cr3t"}]}"#,
         r#"{"secrets": [{"template": "s3cr3t"}]}"#,
-        r#"{"secrets": [{"dst": "a", "template": "s3cr3t", "template": "again"}]}"#,
+        r#"{"env_files": 813373}"#,
     ];
 
     for input in rejected {

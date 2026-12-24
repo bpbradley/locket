@@ -8,261 +8,130 @@ use super::{
     source_path,
 };
 use crate::source::SourcePath;
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, IgnoredAny};
 use serde::ser::{self, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::marker::PhantomData;
 
-/// Implements the scalar `Visitor` methods to fail with a fixed message,
-/// where the default implementations would quote the value.
-macro_rules! reject_scalars {
-    ($message:expr) => {
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Err(E::custom($message))
-        }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Err(E::custom($message))
-        }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Err(E::custom($message))
-        }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Err(E::custom($message))
-        }
-    };
-}
-
-/// A string, or `None` for any other value, so the caller reports the
-/// problem by field name.
-struct Text(Option<String>);
-
-impl Text {
-    fn required<E: de::Error>(self, what: impl fmt::Display) -> Result<String, E> {
-        self.0
-            .ok_or_else(|| E::custom(format_args!("{what} must be a string")))
-    }
-}
-
-impl<'de> Deserialize<'de> for Text {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TextVisitor;
-
-        impl<'de> Visitor<'de> for TextVisitor {
-            type Value = Option<String>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Some(v.to_owned()))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Some(v))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-        }
-
-        deserializer.deserialize_any(TextVisitor).map(Text)
-    }
-}
-
+/// A value as it is written, read before any binding rule applies. A number
+/// or a boolean is dropped here, so no error can quote one.
 #[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
-enum Field {
-    Dst,
-    Template,
-    File,
+#[serde(untagged)]
+enum Written {
+    Text(String),
+    List(Vec<Written>),
+    Table(BTreeMap<String, Written>),
+    Other(IgnoredAny),
 }
 
-impl Field {
-    fn name(&self) -> &'static str {
+impl Written {
+    /// `what` names the field or destination the text belongs to.
+    fn text<E: de::Error>(self, what: impl fmt::Display) -> Result<String, E> {
         match self {
-            Self::Dst => "dst",
-            Self::Template => "template",
-            Self::File => "file",
+            Self::Text(text) => Ok(text),
+            _ => Err(E::custom(format_args!("{what} must be a string"))),
+        }
+    }
+
+    fn binding<D: Dest, E: de::Error>(self) -> Result<Secret<D>, E> {
+        match self {
+            Self::Text(text) => text.parse().map_err(E::custom),
+            Self::Table(fields) => structured(fields),
+            Self::List(_) | Self::Other(_) => Err(E::custom("a binding must be text or a table")),
         }
     }
 }
 
-/// `template` and `file` are literal. There is no `@` handling.
-fn structured<D: Dest>(
-    dst: Option<String>,
-    template: Option<String>,
-    file: Option<String>,
-) -> Result<Secret<D>, BindingError> {
+/// A table of `dst` and one of `template` or `file`. Both sources are
+/// literal. There is no `@` handling.
+fn structured<D: Dest, E: de::Error>(fields: BTreeMap<String, Written>) -> Result<Secret<D>, E> {
+    const FIELDS: &[&str] = &["dst", "template", "file"];
+    let (mut dst, mut template, mut file) = (None, None, None);
+
+    for (name, value) in fields {
+        let field = match name.as_str() {
+            "dst" => &mut dst,
+            "template" => &mut template,
+            "file" => &mut file,
+            _ => return Err(E::unknown_field(&name, FIELDS)),
+        };
+        *field = Some(value.text(format_args!("`{name}`"))?);
+    }
+
     let src = match (template, file) {
-        (Some(template), None) if template.is_empty() => return Err(BindingError::EmptySource),
-        (Some(template), None) => Source::Inline(template),
-        (None, Some(file)) => Source::Disk(source_path(&file)?),
-        _ => return Err(BindingError::AmbiguousSource),
+        (Some(template), None) if template.is_empty() => Err(BindingError::EmptySource),
+        (Some(template), None) => Ok(Source::Inline(template)),
+        (None, Some(file)) => source_path(&file).map(Source::Disk),
+        _ => Err(BindingError::AmbiguousSource),
     };
-    match (dst, src) {
-        (Some(dst), src) => Secret::bound(D::parse_dest(dst.trim())?, src),
+    match (dst, src.map_err(E::custom)?) {
+        (Some(dst), src) => D::parse_dest(dst.trim()).and_then(|dst| Secret::bound(dst, src)),
         (None, Source::Disk(path)) => Ok(Secret::anonymous(path)),
         (None, Source::Inline(_)) => Err(BindingError::MissingDest),
     }
+    .map_err(E::custom)
 }
 
-struct SecretVisitor<D>(PhantomData<D>);
+/// Every key is a destination, including `dst`, `template` and `file`.
+fn by_destination<D: Dest, E: de::Error>(
+    sources: BTreeMap<String, Written>,
+) -> Result<Vec<Secret<D>>, E> {
+    let mut entries: Vec<(String, Secret<D>)> = Vec::with_capacity(sources.len());
 
-impl<'de, D: Dest> Visitor<'de> for SecretVisitor<D> {
-    type Value = Secret<D>;
+    for (key, source) in sources {
+        let source = source.text(format_args!("the source of destination '{key}'"))?;
+        let secret = Secret::<D>::from_pair(&key, &source)
+            .map_err(|e| E::custom(format_args!("destination '{key}': {e}")))?;
 
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a binding: `DEST=SOURCE` text, or a table with `dst` and `template` or `file`")
-    }
-
-    reject_scalars!("a binding must be text or a table");
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        v.parse().map_err(E::custom)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
-        Err(de::Error::custom("a binding must be text or a table"))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let (mut dst, mut template, mut file) = (None, None, None);
-
-        while let Some(field) = map.next_key::<Field>()? {
-            let name = field.name();
-            let slot = match field {
-                Field::Dst => &mut dst,
-                Field::Template => &mut template,
-                Field::File => &mut file,
-            };
-            if slot.is_some() {
-                return Err(de::Error::duplicate_field(name));
-            }
-            *slot = Some(
-                map.next_value::<Text>()?
-                    .required(format_args!("`{name}`"))?,
-            );
+        // Distinct keys can still name one destination, as with
+        // surrounding whitespace. Neither could be preferred.
+        if let Some((earlier, _)) = entries.iter().find(|(_, other)| other.shares_dest(&secret)) {
+            return Err(E::custom(format_args!(
+                "'{earlier}' and '{key}' name the same destination"
+            )));
         }
-
-        structured(dst, template, file).map_err(de::Error::custom)
+        entries.push((key, secret));
     }
+
+    Ok(entries.into_iter().map(|(_, secret)| secret).collect())
 }
 
 impl<'de, D: Dest> Deserialize<'de> for Secret<D> {
     fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
-        deserializer.deserialize_any(SecretVisitor(PhantomData))
+        Written::deserialize(deserializer)?.binding()
     }
 }
 
-struct BindingsVisitor<D>(PhantomData<D>);
-
-impl<'de, D: Dest> Visitor<'de> for BindingsVisitor<D> {
-    type Value = Vec<Secret<D>>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a binding, a list of bindings, or a table of destinations")
-    }
-
-    reject_scalars!("bindings must be text, a list, or a table of destinations");
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        v.parse().map(|secret| vec![secret]).map_err(E::custom)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut secrets = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(secret) = seq.next_element()? {
-            secrets.push(secret);
-        }
-        Ok(secrets)
-    }
-
-    /// Every key is a destination, including `dst`, `template` and `file`.
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries: Vec<(String, Secret<D>)> =
-            Vec::with_capacity(map.size_hint().unwrap_or(0));
-
-        while let Some(key) = map.next_key::<String>()? {
-            let source = map
-                .next_value::<Text>()?
-                .required(format_args!("the source of destination '{key}'"))?;
-            let secret = Secret::<D>::from_pair(&key, &source)
-                .map_err(|e| de::Error::custom(format_args!("destination '{key}': {e}")))?;
-
-            // Distinct keys can still name one destination, as with
-            // surrounding whitespace. Neither could be preferred.
-            if let Some((earlier, _)) = entries.iter().find(|(_, other)| other.shares_dest(&secret))
-            {
-                return Err(de::Error::custom(format_args!(
-                    "'{earlier}' and '{key}' name the same destination"
-                )));
-            }
-            entries.push((key, secret));
-        }
-
-        Ok(entries.into_iter().map(|(_, secret)| secret).collect())
-    }
-}
-
+/// One binding, a list of bindings, or a table of destinations.
 pub fn bindings<'de, De, D>(deserializer: De) -> Result<Vec<Secret<D>>, De::Error>
 where
     De: Deserializer<'de>,
     D: Dest,
 {
-    deserializer.deserialize_any(BindingsVisitor(PhantomData))
+    match Written::deserialize(deserializer)? {
+        Written::List(items) => items.into_iter().map(Written::binding).collect(),
+        Written::Table(sources) => by_destination(sources),
+        text @ Written::Text(_) => text.binding().map(|secret| vec![secret]),
+        Written::Other(_) => Err(de::Error::custom(
+            "bindings must be text, a list, or a table of destinations",
+        )),
+    }
 }
 
+/// One dotenv file path or a list of them.
 pub fn env_files<'de, De>(deserializer: De) -> Result<Vec<EnvSecret>, De::Error>
 where
     De: Deserializer<'de>,
 {
-    struct EnvFilesVisitor;
-
-    fn env_file<E: de::Error>(path: &str) -> Result<EnvSecret, E> {
-        parse_env_file(path).map_err(E::custom)
-    }
-
-    impl<'de> Visitor<'de> for EnvFilesVisitor {
-        type Value = Vec<EnvSecret>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a dotenv file path or a list of them")
-        }
-
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            env_file(v).map(|file| vec![file])
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut files = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-            while let Some(path) = seq.next_element::<Text>()? {
-                files.push(env_file(&path.required("a dotenv file path")?)?);
-            }
-            Ok(files)
-        }
-    }
-
-    deserializer.deserialize_any(EnvFilesVisitor)
+    let paths = match Written::deserialize(deserializer)? {
+        Written::List(paths) => paths,
+        path => vec![path],
+    };
+    paths
+        .into_iter()
+        .map(|path| parse_env_file(&path.text("a dotenv file path")?).map_err(de::Error::custom))
+        .collect()
 }
 
 /// Shorthand text is used whenever it reads back as the same binding. The
