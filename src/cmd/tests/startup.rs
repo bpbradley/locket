@@ -3,54 +3,6 @@
 use super::*;
 
 #[tokio::test]
-async fn status_file_cannot_land_on_an_input_or_an_output() {
-    let fx = Fixture::new();
-    let key = fx.template("key", "original");
-    let previous = fx.write("out/result", "from an earlier run");
-    let out = fx.expand("{root}/out");
-
-    let on_input = inject(
-        &[
-            "--out",
-            &out,
-            "--status-file",
-            &key.to_string_lossy(),
-            "--secret",
-            &fx.expand("result=@{root}/templates/key"),
-        ],
-        &[],
-    )
-    .unwrap();
-    assert!(matches!(
-        crate::cmd::inject::run(on_input).await,
-        Err(LocketError::Secret(SecretError::Overwrite { .. }))
-    ));
-
-    let on_output = inject(
-        &[
-            "--out",
-            &out,
-            "--status-file",
-            &previous.to_string_lossy(),
-            "--secret",
-            "result=text",
-        ],
-        &[],
-    )
-    .unwrap();
-    assert!(matches!(
-        crate::cmd::inject::run(on_output).await,
-        Err(LocketError::Secret(SecretError::Collision { .. }))
-    ));
-
-    assert_eq!(std::fs::read_to_string(key).unwrap(), "original");
-    assert_eq!(
-        std::fs::read_to_string(previous).unwrap(),
-        "from an earlier run"
-    );
-}
-
-#[tokio::test]
 async fn a_start_that_fails_is_not_ready_even_after_one_that_succeeded() {
     let fx = Fixture::new();
     let out = fx.expand("{root}/out");

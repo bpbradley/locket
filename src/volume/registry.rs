@@ -177,7 +177,7 @@ impl VolumeRegistry {
         mountpoint: &AbsolutePath,
     ) -> Result<Result<InjectionPlan, SecretError>, PluginError> {
         let config = spec.manager_config(mountpoint.clone());
-        tokio::task::spawn_blocking(move || InjectionPlan::new(config))
+        tokio::task::spawn_blocking(move || InjectionPlan::new(config, []))
             .await
             .map_err(|e| PluginError::Internal(format!("Join error: {e}")))
     }

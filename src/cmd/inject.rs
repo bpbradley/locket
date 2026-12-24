@@ -19,31 +19,6 @@ pub async fn inject(config: InjectConfig) -> Result<(), LocketError> {
     run(config).await
 }
 
-/// Nothing on disk has changed when this fails, except that the status
-/// file of an earlier run is withdrawn so a failed start never looks ready.
-/// It is left alone only when its own path is unsafe.
-async fn preflight(
-    manager: SecretManagerConfig,
-    status: Option<StatusFile>,
-) -> Result<InjectionPlan, SecretError> {
-    tokio::task::spawn_blocking(move || {
-        let plan = bound(manager).and_then(InjectionPlan::new);
-        let Some(status) = status else {
-            return plan;
-        };
-        let plan = match plan {
-            Ok(plan) => plan.claim(status.path(), "status file")?,
-            Err(e) => {
-                withdraw(&status);
-                return Err(e);
-            }
-        };
-        withdraw(&status);
-        Ok(plan)
-    })
-    .await?
-}
-
 /// `inject` only publishes files, so a configuration that binds none is a
 /// mistake. Left alone it would write nothing and still report ready.
 fn bound(manager: SecretManagerConfig) -> Result<SecretManagerConfig, SecretError> {
@@ -60,7 +35,15 @@ fn withdraw(status: &StatusFile) {
 }
 
 pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
-    let plan = preflight(config.manager, config.status_file.clone()).await?;
+    // Before anything can fail, so a start that fails never looks ready.
+    if let Some(status) = &config.status_file {
+        withdraw(status);
+    }
+
+    let manager = bound(config.manager)?;
+    let plan = tokio::task::spawn_blocking(move || InjectionPlan::new(manager, []))
+        .await
+        .map_err(SecretError::Task)??;
 
     let provider = config.provider.build().await?;
 
@@ -70,7 +53,7 @@ pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
 
     if let Some(status) = &config.status_file {
         debug!("injection complete; creating status file");
-        status.mark_ready().map_err(SecretError::Write)?;
+        status.mark_ready()?;
     }
 
     match config.mode {

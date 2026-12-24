@@ -43,6 +43,8 @@ impl LocketExitCode {
             LocketError::Handler(e) => Self::handler_exit_code(e),
             LocketError::Health(e) => match e {
                 locket::health::HealthError::Unhealthy => 1,
+                locket::health::HealthError::Occupied(_) => sysexits::ExitCode::Config.into(),
+                locket::health::HealthError::Write(_) => sysexits::ExitCode::IoErr.into(),
                 locket::health::HealthError::Io(_) => sysexits::ExitCode::IoErr.into(),
             },
 

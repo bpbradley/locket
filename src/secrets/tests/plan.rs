@@ -100,7 +100,7 @@ fn inline_text_stays_out_of_diagnostics() {
     let config = fx.config(&[&format!("a={MARKER}"), &format!("a={MARKER}-again")]);
 
     let debug = format!("{config:#?}");
-    let Err(error) = InjectionPlan::new(config) else {
+    let Err(error) = InjectionPlan::new(config, []) else {
         panic!("two bindings share a destination");
     };
     let report = format!("{error} {error:?}");

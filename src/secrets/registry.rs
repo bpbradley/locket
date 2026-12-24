@@ -76,8 +76,6 @@ pub(super) enum Rival {
     /// A directory binding, by the directory it reads. Its destination has
     /// to stay a directory even while nothing is beneath it.
     Tree(CanonicalPath),
-    /// A file the invocation writes for another purpose.
-    Reserved(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +92,6 @@ impl From<Conflict> for SecretError {
         let rival = match conflict.rival {
             Rival::Claim(input) => input.to_string(),
             Rival::Tree(source) => source.display().to_string(),
-            Rival::Reserved(purpose) => purpose.to_string(),
         };
         match conflict.relation {
             Relation::Same => Self::Collision {
@@ -168,7 +165,6 @@ pub(super) struct Registry {
     routes: Routes,
     observed: BTreeSet<CanonicalPath>,
     outputs: BTreeMap<PhysicalPath, Output>,
-    reserved: BTreeMap<PhysicalPath, &'static str>,
     /// The destination of every tree route, with the directory it reads.
     directories: BTreeMap<PhysicalPath, CanonicalPath>,
     /// The claims the last plan left unpublished.
@@ -185,7 +181,6 @@ impl Registry {
             routes,
             observed: BTreeSet::new(),
             outputs: BTreeMap::new(),
-            reserved: BTreeMap::new(),
             directories,
             blocked: BTreeSet::new(),
         }
@@ -218,11 +213,6 @@ impl Registry {
             }
             self.observed.insert(file.clone());
         }
-    }
-
-    /// Keeps `place` for a file the invocation writes for `purpose`.
-    pub(super) fn reserve(&mut self, place: PhysicalPath, purpose: &'static str) {
-        self.reserved.insert(place, purpose);
     }
 
     pub(super) fn claimed(&self) -> impl Iterator<Item = PhysicalPath> {
@@ -387,16 +377,15 @@ impl Registry {
         holder: &Holder,
     ) -> Option<(Rival, Relation)> {
         let claimant = |holder: &Holder| Rival::Claim(holder.claim.input.clone());
-        // Whoever is at a place: a reservation, the owner, or failing those
-        // any claim other than the one being judged.
+        // Whoever is at a place: the owner, or failing that any claim other
+        // than the one being judged.
         let occupant = |at: &Path| {
-            let reserved = self.reserved.get(at).copied().map(Rival::Reserved);
             let other = || {
                 contenders
                     .get(at)
                     .and_then(|holders| holders.iter().find(|other| *other != holder))
             };
-            reserved.or_else(|| self.owner(at).or_else(other).map(claimant))
+            self.owner(at).or_else(other).map(claimant)
         };
 
         if let Some(rival) = occupant(place.as_path()) {
@@ -406,7 +395,6 @@ impl Registry {
             return Some((rival, Relation::Above));
         }
 
-        let reserved = beneath(&self.reserved, place).copied().map(Rival::Reserved);
         let filled = || {
             self.directories
                 .get(place.as_path())
@@ -418,8 +406,7 @@ impl Registry {
                 .and_then(|holders| holders.first())
                 .map(claimant)
         };
-        reserved
-            .or_else(claimed)
+        claimed()
             .or_else(filled)
             .map(|rival| (rival, Relation::Below))
     }

@@ -24,13 +24,13 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
 }
 
 /// Nothing on disk has changed when this fails.
-async fn preflight(
+async fn plan(
     manager: SecretManagerConfig,
     env: Vec<EnvSecret>,
 ) -> Result<(InjectionPlan, EnvPlan), LocketError> {
     tokio::task::spawn_blocking(move || {
         let env = EnvPlan::new(env)?;
-        let plan = InjectionPlan::new(manager)?.protect(env.files())?;
+        let plan = InjectionPlan::new(manager, env.files())?;
         Ok((plan, env))
     })
     .await
@@ -39,7 +39,7 @@ async fn preflight(
 
 pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     let max_file_size = config.manager.max_file_size;
-    let (plan, env) = preflight(config.manager, config.env).await?;
+    let (plan, env) = plan(config.manager, config.env).await?;
 
     let provider = config.provider.build().await?;
 

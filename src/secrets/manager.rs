@@ -4,7 +4,7 @@
 //! its outputs in line with its sources.
 
 use crate::events::{Changes, EventHandler, HandlerError, Watches};
-use crate::path::{AbsolutePath, ConfinedPath};
+use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::SecretsProvider;
 use crate::secrets::SecretError;
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
@@ -12,7 +12,7 @@ use crate::secrets::executor::{Executor, OnFailure};
 use crate::secrets::footprint::Footprint;
 use crate::secrets::registry::{Conflict, Registry, Rival};
 use crate::secrets::resolve::Resolver;
-use crate::secrets::route::{Destination, Origin, Routes};
+use crate::secrets::route::{Origin, Routes};
 use crate::source::Survey;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -20,16 +20,24 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{error, warn};
 
-/// Building a plan reads the configured sources but needs no provider and
-/// writes nothing.
+/// The bindings of a configuration, checked against each other and against
+/// the other files the command reads.
 pub(crate) struct InjectionPlan {
     config: SecretManagerConfig,
     registry: Registry,
-    footprint: Footprint,
 }
 
 impl InjectionPlan {
-    pub(crate) fn new(config: SecretManagerConfig) -> Result<Self, SecretError> {
+    /// `also_read` are the files the command reads for another purpose. No
+    /// binding may write over them, so every command has to name them, even
+    /// when there are none.
+    ///
+    /// Reads the configured sources, but needs no provider and writes
+    /// nothing.
+    pub(crate) fn new<'a>(
+        config: SecretManagerConfig,
+        also_read: impl IntoIterator<Item = &'a CanonicalPath>,
+    ) -> Result<Self, SecretError> {
         let routes = Routes::lower(&config.secrets, &config.out)?;
 
         let mut footprint = Footprint::default();
@@ -64,38 +72,11 @@ impl InjectionPlan {
             footprint.write_file(&place)?;
         }
 
-        Self {
-            config,
-            registry,
-            footprint,
+        for file in also_read {
+            footprint.read_file(file)?;
         }
-        .unconflicted()
-    }
 
-    /// Rejects the plan if it writes over `inputs`, files the same
-    /// invocation reads for another purpose.
-    #[cfg(feature = "exec")]
-    pub(crate) fn protect<'a>(
-        mut self,
-        inputs: impl IntoIterator<Item = &'a crate::path::CanonicalPath>,
-    ) -> Result<Self, SecretError> {
-        for input in inputs {
-            self.footprint.read_file(input)?;
-        }
-        Ok(self)
-    }
-
-    /// Rejects the plan if `file`, which the same invocation writes for
-    /// `purpose`, would land on one of the plan's inputs or outputs.
-    pub(crate) fn claim(
-        mut self,
-        file: &AbsolutePath,
-        purpose: &'static str,
-    ) -> Result<Self, SecretError> {
-        let dest = Destination::new(ConfinedPath::beside(file.clone()))?;
-        self.footprint.write_file(dest.place())?;
-        self.registry.reserve(dest.place().clone(), purpose);
-        self.unconflicted()
+        Self { config, registry }.unconflicted()
     }
 
     /// A plan is only valid when every claim can publish.
@@ -166,7 +147,8 @@ impl SecretFileManager {
         config: SecretManagerConfig,
         provider: Arc<dyn SecretsProvider>,
     ) -> Result<Self, SecretError> {
-        Ok(Self::from_plan(InjectionPlan::new(config)?, provider))
+        let plan = InjectionPlan::new(config, [])?;
+        Ok(Self::from_plan(plan, provider))
     }
 
     pub(crate) fn from_plan(plan: InjectionPlan, provider: Arc<dyn SecretsProvider>) -> Self {
@@ -225,7 +207,6 @@ fn report(conflict: &Conflict) {
     let rival: &dyn std::fmt::Display = match &conflict.rival {
         Rival::Claim(input) => input,
         Rival::Tree(source) => source,
-        Rival::Reserved(purpose) => purpose,
     };
     warn!(
         source = %conflict.contender.input,
@@ -336,7 +317,7 @@ mod tests {
         };
 
         assert!(matches!(
-            InjectionPlan::new(config),
+            InjectionPlan::new(config, []),
             Err(SecretError::Loop { .. })
         ));
     }
