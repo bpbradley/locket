@@ -1,11 +1,21 @@
 use crate::volume::types::DockerOptions;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CreateRequest {
     pub name: String,
+    /// Docker sends `null` for a volume created without options.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub opts: DockerOptions,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]

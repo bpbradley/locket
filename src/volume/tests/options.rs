@@ -3,6 +3,21 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+#[test]
+fn a_create_request_can_come_without_options() {
+    let options = |request: &str| {
+        let request: CreateRequest = serde_json::from_str(request).unwrap();
+        request.opts.into_inner()
+    };
+
+    assert!(options(r#"{"Name":"app","Opts":null}"#).is_empty());
+    assert!(options(r#"{"Name":"app"}"#).is_empty());
+    assert_eq!(
+        options(r#"{"Name":"app","Opts":{"secret":"@/t"}}"#).len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn creation_rejects_options_that_cannot_be_provisioned_safely() {
     let host = Host::new();

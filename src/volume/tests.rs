@@ -4,6 +4,7 @@
 mod mounts;
 mod options;
 
+use super::api::CreateRequest;
 use super::config::{MountConfig, VolumeArgs};
 use super::driver::VolumeDriver;
 use super::error::PluginError;
