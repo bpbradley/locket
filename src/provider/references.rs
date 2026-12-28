@@ -105,6 +105,11 @@ where
     T: HasReference + Send + Sync,
 {
     fn parse(&self, raw: &str) -> Option<SecretReference> {
+        // A reference is one line. URL parsing drops line breaks, so the
+        // lines of a whole file would otherwise be read as one reference.
+        if raw.contains(['\n', '\r']) {
+            return None;
+        }
         let parsed = T::Reference::try_parse(raw)?;
         Some(parsed.into())
     }
@@ -174,5 +179,21 @@ mod tests {
     #[test]
     fn test_parse_invalid() {
         assert!(SecretReference::from_str("not-a-secret").is_err());
+    }
+
+    #[cfg(feature = "bao")]
+    #[test]
+    fn text_of_more_than_one_line_is_never_a_reference() {
+        struct Parser;
+        impl HasReference for Parser {
+            type Reference = BaoReference;
+        }
+
+        assert!(Parser.parse("bao://secret/app/field").is_some());
+        assert!(
+            Parser
+                .parse("bao://secret/app/field\nPASSWORD=inline-marker")
+                .is_none()
+        );
     }
 }
