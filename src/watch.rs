@@ -14,6 +14,8 @@ use notify::{
     recommended_watcher,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
 use thiserror::Error;
@@ -42,6 +44,60 @@ pub enum WatchError {
 enum ControlFlow {
     Continue,
     Break,
+}
+
+/// How many reports wait for the loop before further ones count as lost.
+const QUEUE: usize = 1024;
+
+/// Where the monitor's thread leaves its reports. That thread also answers
+/// every request to watch a path, so it must never wait for room here. A
+/// report that does not fit is dropped and remembered as lost.
+struct Inbox {
+    queue: mpsc::Sender<FsEvent>,
+    lost: Arc<AtomicBool>,
+}
+
+/// The loop's end of an [`Inbox`].
+struct Reports {
+    queue: mpsc::Receiver<FsEvent>,
+    lost: Arc<AtomicBool>,
+}
+
+fn queue(room: usize) -> (Inbox, Reports) {
+    let (tx, rx) = mpsc::channel(room);
+    let lost = Arc::new(AtomicBool::new(false));
+    let inbox = Inbox {
+        queue: tx,
+        lost: lost.clone(),
+    };
+    (inbox, Reports { queue: rx, lost })
+}
+
+impl Inbox {
+    /// Reports about metadata and access never take up room.
+    fn leave(&self, report: NotifyResult<Event>) {
+        match report {
+            Ok(event) => {
+                for event in fs_events(&event) {
+                    if self.queue.try_send(event).is_err() {
+                        self.lost.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(error) => warn!(?error, "notify internal error"),
+        }
+    }
+}
+
+impl Reports {
+    /// The next report, or `None` once the monitor is gone. Reports that
+    /// were dropped come out as one [`FsEvent::Overflow`].
+    async fn next(&mut self) -> Option<FsEvent> {
+        if self.lost.swap(false, Ordering::SeqCst) {
+            return Some(FsEvent::Overflow);
+        }
+        self.queue.recv().await
+    }
 }
 
 /// A Filesystem watcher that manages the lifecycle of event collection, debouncing, and flushing.
@@ -76,11 +132,8 @@ impl<H: EventHandler> FsWatcher<H> {
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
-        let (tx, mut rx) = mpsc::channel::<NotifyResult<Event>>(100);
-        let tx_fs = tx.clone();
-        let mut watcher = recommended_watcher(move |res| {
-            let _ = tx_fs.blocking_send(res);
-        })?;
+        let (inbox, mut reports) = queue(QUEUE);
+        let mut watcher = recommended_watcher(move |report| inbox.leave(report))?;
         let watches = self.handler.watches();
         for (path, depth) in watches.targets() {
             if !path.exists() {
@@ -121,13 +174,9 @@ impl<H: EventHandler> FsWatcher<H> {
                         Err(e) => return Err(WatchError::Handler(e)),
                     }
                 }
-                signal = rx.recv() => {
-                    match signal {
-                        Some(Ok(ev)) => ev,
-                        Some(Err(e)) => {
-                            warn!(error=?e, "notify internal error");
-                            continue;
-                        }
+                report = reports.next() => {
+                    match report {
+                        Some(event) => event,
                         None => return Err(WatchError::Disconnected),
                     }
                 }
@@ -137,12 +186,10 @@ impl<H: EventHandler> FsWatcher<H> {
                 }
             };
 
-            if !self.ingest_event(event) {
-                continue;
-            }
+            self.events.register(event);
 
             // Enter debounce loop to coalesce rapid successive events
-            match self.debounce_loop(&mut rx).await? {
+            match self.debounce_loop(&mut reports).await? {
                 ControlFlow::Continue => {
                     self.flush_events().await?;
                 }
@@ -156,10 +203,7 @@ impl<H: EventHandler> FsWatcher<H> {
     }
 
     /// Debounce loop to wait for a quiet period before processing events so as not to overwhelm the handler
-    async fn debounce_loop(
-        &mut self,
-        rx: &mut mpsc::Receiver<NotifyResult<Event>>,
-    ) -> Result<ControlFlow, WatchError> {
+    async fn debounce_loop(&mut self, reports: &mut Reports) -> Result<ControlFlow, WatchError> {
         debug!("Debouncing events for {:?}", self.debounce);
         let deadline = Instant::now() + self.debounce;
 
@@ -183,32 +227,17 @@ impl<H: EventHandler> FsWatcher<H> {
                     }
                 }
                 // New event received before timeout.
-                signal = rx.recv() => {
-                    match signal {
-                        Some(Ok(event)) => {
-                            if self.ingest_event(event) {
-                                // Reset the timer
-                                sleep.as_mut().reset(Instant::now() + self.debounce);
-                            }
-                        }
-                        Some(Err(e)) => {
-                            warn!(error=?e, "notify internal error");
+                report = reports.next() => {
+                    match report {
+                        Some(event) => {
+                            self.events.register(event);
+                            sleep.as_mut().reset(Instant::now() + self.debounce);
                         }
                         None => return Err(WatchError::Disconnected),
                     }
                 }
             }
         }
-    }
-
-    /// Ingest a filesystem event into the registry, returning true if it was relevant
-    fn ingest_event(&mut self, event: Event) -> bool {
-        let reports = fs_events(&event);
-        let relevant = !reports.is_empty();
-        for report in reports {
-            self.events.register(report);
-        }
-        relevant
     }
 
     /// Flush the registered events to the handler for processing
@@ -325,7 +354,7 @@ mod tests {
     use crate::path::AbsolutePath;
     use async_trait::async_trait;
     use futures::future::BoxFuture;
-    use notify::event::{CreateKind, Flag, MetadataKind, RenameMode};
+    use notify::event::{AccessKind, CreateKind, Flag, MetadataKind, RenameMode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -389,6 +418,23 @@ mod tests {
         paths
             .iter()
             .fold(Event::new(kind), |event, path| event.add_path(path.into()))
+    }
+
+    #[tokio::test]
+    async fn a_report_that_finds_no_room_is_dropped_and_counted_as_lost() {
+        let (inbox, mut reports) = queue(1);
+        let created = |path| Ok(report(EventKind::Create(CreateKind::File), &[path]));
+        let opened = Ok(report(EventKind::Access(AccessKind::Any), &["/a"]));
+
+        inbox.leave(opened);
+        inbox.leave(created("/a"));
+        inbox.leave(created("/b"));
+
+        assert_eq!(reports.next().await, Some(FsEvent::Overflow));
+        assert_eq!(
+            reports.next().await,
+            Some(FsEvent::Changed(AbsolutePath::new("/a")))
+        );
     }
 
     #[test]

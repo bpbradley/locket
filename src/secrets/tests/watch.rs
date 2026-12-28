@@ -84,6 +84,26 @@ async fn a_file_found_in_a_directory_source_is_watched_itself_where_it_can_be() 
 }
 
 #[tokio::test]
+async fn a_tree_of_many_directories_is_watched_without_holding_up_the_monitor() {
+    let fx = Fixture::new();
+    for dir in 0..160 {
+        fx.template(format!("app/{dir}/file"), "plain");
+    }
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    watched(manager, async {
+        // The monitor reports every directory it opens while a watch is
+        // registered. Once those reports held up its thread, and no later
+        // watch could be registered.
+        std::fs::write(fx.root().join("templates/app/0/file"), "edited").unwrap();
+        wait_for_content(&fx.out().join("0/file"), Some("edited")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_real_monitor_reports_what_a_quiet_period_undid() {
     let fx = Fixture::new();
     let first = fx.template("app/first", "{{ test:user }}");
