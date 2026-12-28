@@ -164,3 +164,30 @@ async fn failed_provisioning_releases_only_the_mount_it_acquired() {
     let served = registry.mount(&app, &mount_id()).await.unwrap();
     assert_eq!(Fixture::tree(&served), tree([("late", "arrived")]));
 }
+
+#[tokio::test]
+async fn a_failed_save_undoes_only_what_the_request_added() {
+    let host = Host::new();
+    let registry = host.start().await;
+    let options = || host.options(&[("secret.key", "{{ test:key }}")]);
+    let [used, fresh] = ["used", "fresh"].map(name);
+    for volume in [&used, &fresh] {
+        registry.create(volume.clone(), options()).await.unwrap();
+    }
+    registry.mount(&used, &mount_id()).await.unwrap();
+
+    // A directory where the state file is written makes every save fail.
+    std::fs::create_dir(host.fx.root().join("state/state.tmp")).unwrap();
+
+    // A consumer on record keeps its mount when its request is repeated.
+    assert!(registry.mount(&used, &mount_id()).await.is_err());
+    assert!(host.mounter.holds(&host.mountpoint("used")));
+
+    // A new consumer is not served, and its mount is released again.
+    assert!(registry.mount(&fresh, &mount_id()).await.is_err());
+    assert!(!host.mounter.holds(&host.mountpoint("fresh")));
+
+    // A volume that cannot be saved is not created.
+    assert!(registry.create(name("unsaved"), options()).await.is_err());
+    assert_eq!(listed(&registry).await, ["fresh", "used"]);
+}

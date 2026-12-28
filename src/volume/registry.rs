@@ -71,6 +71,13 @@ impl Volume {
     }
 }
 
+/// What a mount request got.
+struct Attached {
+    mountpoint: PathBuf,
+    /// Whether the request added its consumer or repeated one on record.
+    added: bool,
+}
+
 pub struct VolumeRegistry {
     state: StateFile,
     runtime_dir: CanonicalPath,
@@ -292,7 +299,7 @@ impl VolumeRegistry {
 
     /// Records `id` as a consumer, provisioning the volume if nothing
     /// serves it yet.
-    async fn attach(&self, name: &VolumeName, id: &MountId) -> Result<PathBuf, PluginError> {
+    async fn attach(&self, name: &VolumeName, id: &MountId) -> Result<Attached, PluginError> {
         let vol_arc = self.find(name).await?;
 
         loop {
@@ -324,8 +331,10 @@ impl VolumeRegistry {
                 }
             }
 
-            vol.record.consumers.insert(id.clone());
-            return Ok(vol.mountpoint.to_path_buf());
+            return Ok(Attached {
+                added: vol.record.consumers.insert(id.clone()),
+                mountpoint: vol.mountpoint.to_path_buf(),
+            });
         }
     }
 
@@ -381,10 +390,16 @@ impl VolumeDriver for VolumeRegistry {
             mountpoint,
             state: VolumeLifecycle::Idle,
         };
-        lock.insert(name, Arc::new(RwLock::new(volume)));
+        lock.insert(name.clone(), Arc::new(RwLock::new(volume)));
         drop(lock);
 
-        self.persist().await
+        // A volume that is not saved would be gone at the next start, and
+        // a repeated request would find it with these options.
+        if let Err(e) = self.persist().await {
+            self.volumes.write().await.remove(&name);
+            return Err(e);
+        }
+        Ok(())
     }
 
     async fn remove(&self, name: &VolumeName) -> Result<(), PluginError> {
@@ -411,17 +426,20 @@ impl VolumeDriver for VolumeRegistry {
     }
 
     async fn mount(&self, name: &VolumeName, id: &MountId) -> Result<PathBuf, PluginError> {
-        let path = self.attach(name, id).await?;
+        let attached = self.attach(name, id).await?;
 
         // A consumer that is not on record would lose its mount at the next
-        // start, so the mount only succeeds once it is saved.
+        // start, so the mount only succeeds once it is saved. A consumer
+        // that was on record before this request stays, with its mount.
         if let Err(e) = self.persist().await {
-            if let Err(cleanup) = self.detach(name, id).await {
+            if attached.added
+                && let Err(cleanup) = self.detach(name, id).await
+            {
                 error!(volume=%name, "Failed to release unsaved mount: {}", cleanup);
             }
             return Err(e);
         }
-        Ok(path)
+        Ok(attached.mountpoint)
     }
 
     async fn unmount(&self, name: &VolumeName, id: &MountId) -> Result<(), PluginError> {
