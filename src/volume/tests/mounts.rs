@@ -176,8 +176,10 @@ async fn a_failed_save_undoes_only_what_the_request_added() {
     }
     registry.mount(&used, &mount_id()).await.unwrap();
 
-    // A directory where the state file is written makes every save fail.
-    std::fs::create_dir(host.fx.root().join("state/state.tmp")).unwrap();
+    // A directory in the place of the state file makes every save fail.
+    let state = host.fx.root().join("state/state.json");
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
 
     // A consumer on record keeps its mount when its request is repeated.
     assert!(registry.mount(&used, &mount_id()).await.is_err());

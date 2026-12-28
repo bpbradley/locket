@@ -115,7 +115,7 @@ impl VolumeRegistry {
         }
 
         let registry = Self {
-            state: StateFile::in_dir(&state_dir),
+            state: StateFile::in_dir(state_dir),
             runtime_dir: runtime_dir.canonicalize()?,
             defaults,
             mounter,

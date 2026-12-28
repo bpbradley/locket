@@ -2,13 +2,15 @@
 
 use super::error::PluginError;
 use super::types::{DockerOptions, MountId, VolumeName};
-use crate::path::AbsolutePath;
+use crate::path::{AbsolutePath, ConfinedFile};
+use crate::write::{FileWriter, FsMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::{Mutex, MutexGuard};
+use tokio::task::spawn_blocking;
 use tracing::error;
 
 /// The persisted identity of a volume. Driver options are kept exactly as
@@ -26,7 +28,7 @@ pub(super) struct VolumeRecord {
 }
 
 pub(super) struct StateFile {
-    path: AbsolutePath,
+    file: ConfinedFile,
     saving: Mutex<()>,
 }
 
@@ -38,9 +40,12 @@ pub(super) struct Save<'a> {
 }
 
 impl StateFile {
-    pub(super) fn in_dir(dir: &AbsolutePath) -> Self {
+    pub(super) fn in_dir(dir: AbsolutePath) -> Self {
+        let name = "state.json"
+            .parse()
+            .expect("a plain name is a relative path");
         Self {
-            path: dir.join("state.json"),
+            file: ConfinedFile::beneath(dir, name),
             saving: Mutex::new(()),
         }
     }
@@ -51,7 +56,8 @@ impl StateFile {
     /// plugin starts without volumes. Left in place, the next save would
     /// replace it. Fails only when the file cannot be moved.
     pub(super) async fn load(&self) -> io::Result<Vec<VolumeRecord>> {
-        let problem = match tokio::fs::read(&self.path).await {
+        let path = self.file.path();
+        let problem = match tokio::fs::read(&path).await {
             Ok(data) => match serde_json::from_slice(&data) {
                 Ok(records) => return Ok(records),
                 // The parser's message can quote a saved option, and an
@@ -62,11 +68,11 @@ impl StateFile {
             Err(e) => e.to_string(),
         };
 
-        let aside = self.aside();
-        match tokio::fs::rename(&self.path, &aside).await {
+        let aside = Self::aside(&path);
+        match tokio::fs::rename(&path, &aside).await {
             Ok(()) => {
                 error!(
-                    path = %self.path,
+                    %path,
                     moved_to = %aside.display(),
                     %problem,
                     "saved volumes are unusable; starting without them"
@@ -76,15 +82,14 @@ impl StateFile {
             Err(e) => Err(io::Error::new(
                 e.kind(),
                 format!(
-                    "saved volumes at {} are unusable ({problem}) and could not be moved aside: {e}",
-                    self.path
+                    "saved volumes at {path} are unusable ({problem}) and could not be moved aside: {e}"
                 ),
             )),
         }
     }
 
-    fn aside(&self) -> PathBuf {
-        let mut aside = self.path.as_os_str().to_owned();
+    fn aside(path: &Path) -> PathBuf {
+        let mut aside = path.as_os_str().to_owned();
         aside.push(format!(".corrupt-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
         aside.into()
     }
@@ -98,13 +103,17 @@ impl StateFile {
 }
 
 impl Save<'_> {
+    /// Saved options can hold credentials, so the file is private, and so
+    /// is a state directory made for it.
     pub(super) async fn write(self, records: &[VolumeRecord]) -> Result<(), PluginError> {
-        let json = serde_json::to_string_pretty(records).map_err(PluginError::Json)?;
+        let json = serde_json::to_vec_pretty(records).map_err(PluginError::Json)?;
 
-        let path = &self.file.path;
-        let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, json).await?;
-        tokio::fs::rename(&tmp, path).await?;
+        let file = self.file.file.clone();
+        spawn_blocking(move || {
+            FileWriter::new(FsMode::new(0o600), FsMode::new(0o700)).atomic_write(&file, &json)
+        })
+        .await
+        .map_err(|e| PluginError::Internal(format!("Join error: {e}")))??;
         Ok(())
     }
 }

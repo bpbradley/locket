@@ -117,10 +117,8 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
-        let fx = Fixture::new();
-        std::fs::create_dir(fx.root().join("state")).unwrap();
         Self {
-            fx,
+            fx: Fixture::new(),
             mounter: Arc::default(),
             providers: Arc::new(FakeProviders {
                 provider: Arc::new(MockProvider::new([("test:key", "value")])),

@@ -1,6 +1,7 @@
 //! Volume options, at creation and when restored from saved state.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 #[tokio::test]
 async fn creation_rejects_options_that_cannot_be_provisioned_safely() {
@@ -124,6 +125,23 @@ async fn volume_settings_reach_the_mount_and_the_injection() {
         "{result:?}"
     );
     assert_eq!(host.mounter.capacity(), Some(MemSize::from_mb(2)));
+}
+
+#[tokio::test]
+async fn saved_state_is_private_and_so_is_a_directory_made_for_it() {
+    let host = Host::new();
+    let registry = host.start().await;
+    registry
+        .create(name("app"), DockerOptions::new())
+        .await
+        .unwrap();
+
+    let mode = |path: &str| {
+        let metadata = std::fs::metadata(host.fx.root().join(path)).unwrap();
+        metadata.permissions().mode() & 0o777
+    };
+    assert_eq!(mode("state"), 0o700);
+    assert_eq!(mode("state/state.json"), 0o600);
 }
 
 #[tokio::test]
