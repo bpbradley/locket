@@ -81,7 +81,8 @@ impl<H: EventHandler> FsWatcher<H> {
         let mut watcher = recommended_watcher(move |res| {
             let _ = tx_fs.blocking_send(res);
         })?;
-        for (path, depth) in self.handler.watches().targets() {
+        let watches = self.handler.watches();
+        for (path, depth) in watches.targets() {
             if !path.exists() {
                 return Err(WatchError::SourceMissing(path.to_path_buf()));
             }
@@ -91,6 +92,18 @@ impl<H: EventHandler> FsWatcher<H> {
             };
             watcher.watch(path, mode)?;
             info!(?path, ?depth, "watching for changes");
+        }
+
+        let refused: Vec<notify::Error> = watches
+            .members()
+            .filter_map(|file| watcher.watch(file, RecursiveMode::NonRecursive).err())
+            .collect();
+        if let Some(error) = refused.first() {
+            warn!(
+                files = refused.len(),
+                %error,
+                "could not watch every file of a directory source on its own; a write made through another name for such a file, like a single file mounted into a container, goes unseen"
+            );
         }
 
         loop {

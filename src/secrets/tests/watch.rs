@@ -58,6 +58,32 @@ async fn a_file_source_is_watched_itself_and_through_its_directory() {
 }
 
 #[tokio::test]
+async fn a_file_found_in_a_directory_source_is_watched_itself_where_it_can_be() {
+    let fx = Fixture::new();
+    let key = fx.template("app/key", "{{ test:user }}");
+    let gone = fx.template("app/gone", "gone");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    // A file that cannot be watched does not keep the others from it.
+    std::fs::remove_file(&gone).unwrap();
+
+    let output = fx.out().join("key");
+    watched(manager, async {
+        // Written through another name for the same file, as when a
+        // container is given a single file as a bind mount inside a
+        // mounted directory. The watch on the directory does not report
+        // this.
+        let alias = fx.root().join("alias");
+        std::fs::hard_link(&key, &alias).unwrap();
+        std::fs::write(&alias, "{{ test:pass }}").unwrap();
+        wait_for_content(&output, Some("hunter2")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_real_monitor_reports_what_a_quiet_period_undid() {
     let fx = Fixture::new();
     let first = fx.template("app/first", "{{ test:user }}");

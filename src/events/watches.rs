@@ -18,6 +18,7 @@ pub enum Depth {
 pub struct Watches {
     dirs: BTreeMap<AbsolutePath, Depth>,
     files: BTreeSet<AbsolutePath>,
+    members: BTreeSet<AbsolutePath>,
 }
 
 impl Watches {
@@ -43,11 +44,19 @@ impl Watches {
         self.files.insert(file);
     }
 
+    /// Reports a write to `file`, found beneath a watched tree, that is
+    /// made through another name for it. The tree reports everything else
+    /// about the file, so going without this watch costs only that.
+    pub fn member(&mut self, file: impl AsRef<Path>) {
+        self.members.insert(AbsolutePath::new(file));
+    }
+
     pub fn merge(&mut self, other: Watches) {
         for (dir, depth) in other.dirs {
             self.dir(dir, depth);
         }
         self.files.extend(other.files);
+        self.members.extend(other.members);
     }
 
     fn dir(&mut self, dir: AbsolutePath, depth: Depth) {
@@ -66,6 +75,12 @@ impl Watches {
             .map(|(dir, depth)| (dir, *depth));
         let files = self.files.iter().map(|file| (file, Depth::Shallow));
         dirs.chain(files)
+    }
+
+    /// The files of trees to register on their own, where the monitor
+    /// allows it. A file that [`Watches::targets`] names is left out.
+    pub fn members(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.members.difference(&self.files)
     }
 
     fn covered(&self, dir: &AbsolutePath) -> bool {
@@ -87,6 +102,8 @@ mod tests {
         watches.tree(AbsolutePath::new("/tpl"));
         watches.file("/tpl/sub/pinned");
         watches.tree(AbsolutePath::new("/tpl/sub/deeper"));
+        watches.member("/tpl/sub/pinned");
+        watches.member("/tpl/found");
 
         let mut other = Watches::default();
         other.file("/srv/conf/one");
@@ -109,5 +126,10 @@ mod tests {
                 ("/tpl/sub/pinned", Depth::Shallow),
             ]
         );
+        let members: Vec<_> = watches
+            .members()
+            .map(|path| path.to_str().unwrap())
+            .collect();
+        assert_eq!(members, ["/tpl/found"]);
     }
 }

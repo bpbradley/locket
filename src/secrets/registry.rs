@@ -179,6 +179,11 @@ impl Registry {
         &self.routes
     }
 
+    /// Every file found on disk that a route reads.
+    pub(super) fn observed(&self) -> impl Iterator<Item = &CanonicalPath> {
+        self.observed.iter()
+    }
+
     /// Takes in what a look at the disk found. Sources the survey found
     /// missing are forgotten, and every file it found is due to be written
     /// again. What the survey could not see stays as it was.
