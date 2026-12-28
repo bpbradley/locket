@@ -33,6 +33,8 @@ static KEY_INVALID_CHARS: LazyLock<Regex> =
 static PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[a-zA-Z0-9_/-]*$").expect("regex must be valid"));
 
+/// Messages never quote the text that failed to parse. Whatever opens with
+/// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum InfisicalParseError {
     #[error("reference must start with 'infisical://'")]
@@ -41,8 +43,10 @@ pub enum InfisicalParseError {
     #[error("missing secret key in path")]
     MissingKey,
 
-    #[error("'infisical://{0}' is missing secret key. Did you mean 'infisical:///{0}'?")]
-    KeyAsHost(String),
+    #[error(
+        "missing secret key. A reference without a host has three slashes: 'infisical:///<key>'"
+    )]
+    KeyAsHost,
 
     #[error("invalid URL format: {0}")]
     Url(#[from] url::ParseError),
@@ -53,23 +57,23 @@ pub enum InfisicalParseError {
     #[error("validation error: {0}")]
     Validation(#[from] ValidationError),
 
-    #[error("query param error: {0}")]
+    #[error("invalid query parameters")]
     QueryParam(#[from] serde_urlencoded::de::Error),
 }
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
-    #[error("invalid slug '{0}': must contain only lowercase letters, numbers, and hyphens")]
-    Slug(String),
+    #[error("invalid slug: must contain only lowercase letters, numbers, and hyphens")]
+    Slug,
 
-    #[error("invalid secret key '{0}': cannot contain slashes, colons, or control characters")]
-    Key(String),
+    #[error("invalid secret key: cannot contain slashes, colons, or control characters")]
+    Key,
 
-    #[error("invalid project ID '{0}': must be a valid UUID")]
-    ProjectId(String),
+    #[error("invalid project ID: must be a valid UUID")]
+    ProjectId,
 
-    #[error("invalid path '{0}': must start with '/' and contain only alphanumerics and dashes")]
-    Path(String),
+    #[error("invalid path: must start with '/' and contain only alphanumerics and dashes")]
+    Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -89,7 +93,7 @@ impl ReferenceSyntax for InfisicalReference {
         Self::from_str(raw)
             .inspect_err(|e| {
                 if !matches!(e, InfisicalParseError::InvalidScheme) {
-                    tracing::warn!("Invalid Infisical reference '{}': {}", raw, e);
+                    tracing::warn!("text that opens like an Infisical reference is not one: {e}");
                 }
             })
             .ok()
@@ -116,10 +120,8 @@ impl FromStr for InfisicalReference {
 
         let url = Url::parse(s)?;
 
-        if let Some(host) = url.host_str()
-            && (url.path() == "/" || url.path().is_empty())
-        {
-            return Err(InfisicalParseError::KeyAsHost(host.to_string()));
+        if url.host_str().is_some() && (url.path() == "/" || url.path().is_empty()) {
+            return Err(InfisicalParseError::KeyAsHost);
         }
 
         let path = url.path();
@@ -210,7 +212,7 @@ impl TryFrom<String> for InfisicalSlug {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if !SLUG_RE.is_match(&value) {
-            return Err(ValidationError::Slug(value));
+            return Err(ValidationError::Slug);
         }
         Ok(Self(value))
     }
@@ -246,7 +248,7 @@ impl InfisicalSecretKey {
     pub fn parse(s: impl Into<String>) -> Result<Self, ValidationError> {
         let s = s.into();
         if KEY_INVALID_CHARS.is_match(&s) {
-            return Err(ValidationError::Key(s));
+            return Err(ValidationError::Key);
         }
         Ok(Self(s))
     }
@@ -266,8 +268,7 @@ impl TryFrom<String> for InfisicalProjectId {
     type Error = ValidationError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let uuid = Uuid::parse_str(&value)
-            .map_err(|_| ValidationError::ProjectId(format!("'{}' is not a valid UUID", value)))?;
+        let uuid = Uuid::parse_str(&value).map_err(|_| ValidationError::ProjectId)?;
         Ok(Self(uuid))
     }
 }
@@ -317,7 +318,7 @@ impl TryFrom<String> for InfisicalPath {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if !PATH_RE.is_match(&value) {
-            return Err(ValidationError::Path(value));
+            return Err(ValidationError::Path);
         }
         Ok(Self(value))
     }
@@ -338,6 +339,22 @@ impl From<InfisicalPath> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_parse_never_quotes_the_text() {
+        for text in [
+            "infisical://marker",
+            "infisical:///mar:ker",
+            "infisical:///key?env=Marker",
+            "infisical:///key?path=marker",
+            "infisical:///key?project_id=marker",
+        ] {
+            let error = InfisicalReference::from_str(text)
+                .expect_err(text)
+                .to_string();
+            assert!(!error.to_lowercase().contains("marker"), "{error}");
+        }
+    }
 
     #[test]
     fn test_parse_full_reference() {
@@ -401,7 +418,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            Err(InfisicalParseError::Validation(ValidationError::Key(_)))
+            Err(InfisicalParseError::Validation(ValidationError::Key))
         ));
     }
 
@@ -411,7 +428,7 @@ mod tests {
         let err = InfisicalReference::from_str(raw);
         assert!(matches!(
             err,
-            Err(InfisicalParseError::Validation(ValidationError::Key(_)))
+            Err(InfisicalParseError::Validation(ValidationError::Key))
         ));
     }
 
@@ -431,20 +448,20 @@ mod tests {
         assert!(InfisicalPath::try_from("/prod/backend-service/v1".to_string()).is_ok());
         assert!(InfisicalPath::try_from("/TEST_AREA/my_folder".to_string()).is_ok());
         let err = InfisicalPath::try_from("/prod/my folder".to_string()).unwrap_err();
-        assert!(matches!(err, ValidationError::Path(_)));
+        assert!(matches!(err, ValidationError::Path));
 
         let err = InfisicalPath::try_from("/prod/v1.0".to_string()).unwrap_err();
-        assert!(matches!(err, ValidationError::Path(_)));
+        assert!(matches!(err, ValidationError::Path));
 
         let err = InfisicalPath::try_from("prod/db".to_string()).unwrap_err();
-        assert!(matches!(err, ValidationError::Path(_)));
+        assert!(matches!(err, ValidationError::Path));
     }
 
     #[test]
     fn test_project_id_validation() {
         assert!(InfisicalProjectId::try_from(Uuid::new_v4().to_string()).is_ok());
         let err = InfisicalProjectId::try_from("invalid-uuid".to_string()).unwrap_err();
-        assert!(matches!(err, ValidationError::ProjectId(_)));
+        assert!(matches!(err, ValidationError::ProjectId));
     }
 
     #[test]

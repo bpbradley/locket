@@ -14,6 +14,8 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// Messages never quote the text that failed to parse. Whatever opens with
+/// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum BaoParseError {
     #[error("reference must start with 'bao://'")]
@@ -37,11 +39,11 @@ pub enum BaoParseError {
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
-    #[error("invalid mount '{0}': cannot be empty or contain '/'")]
-    Mount(String),
+    #[error("invalid mount: cannot be empty or contain '/'")]
+    Mount,
 
-    #[error("invalid path '{0}': segments cannot be empty")]
-    Path(String),
+    #[error("invalid path: segments cannot be empty")]
+    Path,
 
     #[error("field cannot be empty")]
     Field,
@@ -66,7 +68,7 @@ impl TryFrom<String> for BaoMount {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.is_empty() || value.contains('/') {
-            return Err(ValidationError::Mount(value));
+            return Err(ValidationError::Mount);
         }
         Ok(Self(value))
     }
@@ -105,7 +107,7 @@ pub struct BaoPath(Vec<String>);
 impl BaoPath {
     pub fn new(segments: Vec<String>) -> Result<Self, ValidationError> {
         if segments.is_empty() || segments.iter().any(String::is_empty) {
-            return Err(ValidationError::Path(segments.join("/")));
+            return Err(ValidationError::Path);
         }
         Ok(Self(segments))
     }
@@ -228,7 +230,7 @@ impl ReferenceSyntax for BaoReference {
         Self::from_str(raw)
             .inspect_err(|e| {
                 if !matches!(e, BaoParseError::InvalidScheme) {
-                    tracing::warn!("Invalid OpenBao reference '{}': {}", raw, e);
+                    tracing::warn!("text that opens like an OpenBao reference is not one: {e}");
                 }
             })
             .ok()
@@ -266,6 +268,14 @@ impl fmt::Display for BaoReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_parse_never_quotes_the_text() {
+        for text in ["bao://secret/marker", "bao://secret/marker//field"] {
+            let error = BaoReference::from_str(text).expect_err(text).to_string();
+            assert!(!error.to_lowercase().contains("marker"), "{error}");
+        }
+    }
 
     #[test]
     fn test_parse_bao_simple() {
@@ -314,7 +324,7 @@ mod tests {
         let err = BaoReference::from_str(raw);
         assert!(matches!(
             err,
-            Err(BaoParseError::Validation(ValidationError::Path(_)))
+            Err(BaoParseError::Validation(ValidationError::Path))
         ));
     }
 

@@ -25,8 +25,8 @@ pub use op::{OpParseError, OpReference};
 /// Errors that can occur when parsing a specific Secret Reference string.
 #[derive(Debug, Error)]
 pub enum ReferenceParseError {
-    #[error("unknown or invalid secret format: {0}")]
-    UnknownFormat(String),
+    #[error("unknown or invalid secret format")]
+    UnknownFormat,
 
     #[cfg(any(feature = "op", feature = "connect"))]
     #[error(transparent)]
@@ -163,7 +163,7 @@ impl FromStr for SecretReference {
         }
 
         // Fallback
-        Err(ReferenceParseError::UnknownFormat(s.to_string()))
+        Err(ReferenceParseError::UnknownFormat)
     }
 }
 

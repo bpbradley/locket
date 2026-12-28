@@ -5,6 +5,8 @@ use std::str::FromStr;
 use thiserror::Error;
 
 #[cfg(any(feature = "op", feature = "connect"))]
+/// Messages never quote the text that failed to parse. Whatever opens with
+/// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum OpParseError {
     #[error("reference must start with 'op://'")]
@@ -104,7 +106,7 @@ impl ReferenceSyntax for OpReference {
         Self::from_str(raw)
             .inspect_err(|e| {
                 if !matches!(e, OpParseError::InvalidScheme) {
-                    tracing::warn!("Invalid Infisical reference '{}': {}", raw, e);
+                    tracing::warn!("text that opens like a 1Password reference is not one: {e}");
                 }
             })
             .ok()
@@ -136,6 +138,14 @@ impl std::fmt::Display for OpReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_parse_never_quotes_the_text() {
+        for text in ["op://vault/item\nPASSWORD=marker", "op://marker"] {
+            let error = OpReference::from_str(text).expect_err(text).to_string();
+            assert!(!error.to_lowercase().contains("marker"), "{error}");
+        }
+    }
 
     #[test]
     fn test_parse_op_2_segment() {
