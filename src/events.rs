@@ -14,7 +14,7 @@ use crate::{env::EnvError, process::ProcessError};
 use crate::{provider::ProviderError, secrets::SecretError};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::process::ExitStatus;
 use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
@@ -181,15 +181,6 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
 pub enum FsEvent {
     /// Something appeared, changed or went away at this path.
     Changed(AbsolutePath),
-    /// The path was renamed away. Where to is not known.
-    Departed(AbsolutePath),
-    /// Something was renamed to this path. From where is not known.
-    Arrived(AbsolutePath),
-    /// A rename with both ends known.
-    Moved {
-        from: AbsolutePath,
-        to: AbsolutePath,
-    },
     /// Reports were lost, so anything may have changed.
     Overflow,
 }
@@ -199,7 +190,6 @@ pub enum FsEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
     touched: BTreeSet<AbsolutePath>,
-    moves: BTreeMap<AbsolutePath, AbsolutePath>,
     everything: bool,
 }
 
@@ -209,15 +199,7 @@ impl Changes {
         self.touched.iter()
     }
 
-    /// The renames, as `(from, to)`, that were the only thing to happen at
-    /// either end. A rename of a directory says nothing about changes
-    /// beneath it. Those are in [`Changes::touched`].
-    pub fn moves(&self) -> impl Iterator<Item = (&AbsolutePath, &AbsolutePath)> {
-        self.moves.iter()
-    }
-
-    /// Reports were lost. The touched paths are incomplete and no rename
-    /// can be trusted.
+    /// Reports were lost, so the touched paths are not all there is.
     pub fn everything(&self) -> bool {
         self.everything
     }
@@ -242,21 +224,10 @@ impl FromIterator<FsEvent> for Changes {
     }
 }
 
-/// What the reports of one quiet period said about a single path.
-#[derive(Debug, Default)]
-struct Trace {
-    changed: bool,
-    departures: u32,
-    arrivals: u32,
-    moved_from: u32,
-    moved_to: u32,
-}
-
 /// Collects the reports of one quiet period into [`Changes`].
 #[derive(Debug, Default)]
 pub struct FsEventRegistry {
-    traces: BTreeMap<AbsolutePath, Trace>,
-    moves: Vec<(AbsolutePath, AbsolutePath)>,
+    touched: BTreeSet<AbsolutePath>,
     overflowed: bool,
 }
 
@@ -267,36 +238,11 @@ impl FsEventRegistry {
 
     pub fn register(&mut self, event: FsEvent) {
         match event {
-            FsEvent::Changed(path) => self.trace(path).changed = true,
-            FsEvent::Departed(path) => self.trace(path).departures += 1,
-            FsEvent::Arrived(path) => self.trace(path).arrivals += 1,
-            FsEvent::Moved { from, to } => {
-                self.trace(from.clone()).moved_from += 1;
-                self.trace(to.clone()).moved_to += 1;
-                self.moves.push((from, to));
+            FsEvent::Changed(path) => {
+                self.touched.insert(path);
             }
             FsEvent::Overflow => self.overflowed = true,
         }
-    }
-
-    fn trace(&mut self, path: AbsolutePath) -> &mut Trace {
-        self.traces.entry(path).or_default()
-    }
-
-    /// A rename can be trusted when it is all that happened at both of its
-    /// ends. Some monitors announce each end on its own before the pair,
-    /// so one departure matched by one arrival belongs to the rename.
-    fn unambiguous(&self, from: &AbsolutePath, to: &AbsolutePath) -> bool {
-        let (Some(left), Some(reached)) = (self.traces.get(from), self.traces.get(to)) else {
-            return false;
-        };
-        !left.changed
-            && !reached.changed
-            && (left.moved_from, left.moved_to) == (1, 0)
-            && (reached.moved_from, reached.moved_to) == (0, 1)
-            && (left.arrivals, reached.departures) == (0, 0)
-            && left.departures == reached.arrivals
-            && left.departures <= 1
     }
 
     /// Hands over everything collected and starts the next period empty.
@@ -308,23 +254,15 @@ impl FsEventRegistry {
                 ..Changes::default()
             };
         }
-
-        let moves = collected
-            .moves
-            .iter()
-            .filter(|(from, to)| collected.unambiguous(from, to))
-            .cloned()
-            .collect();
         Changes {
-            touched: collected.traces.into_keys().collect(),
-            moves,
+            touched: collected.touched,
             everything: false,
         }
     }
 
     /// Returns true if nothing is waiting to be handed over.
     pub fn is_empty(&self) -> bool {
-        !self.overflowed && self.traces.is_empty()
+        !self.overflowed && self.touched.is_empty()
     }
 }
 
@@ -381,88 +319,20 @@ mod tests {
         FsEvent::Changed(path(raw))
     }
 
-    fn moved(from: &str, to: &str) -> FsEvent {
-        FsEvent::Moved {
-            from: path(from),
-            to: path(to),
-        }
-    }
-
     fn touched(changes: &Changes) -> Vec<AbsolutePath> {
         changes.touched().cloned().collect()
     }
 
-    fn moves(changes: &Changes) -> Vec<(AbsolutePath, AbsolutePath)> {
-        changes
-            .moves()
-            .map(|(from, to)| (from.clone(), to.clone()))
-            .collect()
-    }
-
     #[test]
     fn a_path_stays_touched_whatever_happened_to_it_later() {
-        let written_then_removed = Changes::from_iter([changed("/a"), changed("/a")]);
-        assert_eq!(touched(&written_then_removed), [path("/a")]);
-
-        let moved_then_removed = Changes::from_iter([moved("/a", "/b"), changed("/b")]);
-        assert_eq!(touched(&moved_then_removed), [path("/a"), path("/b")]);
-        assert_eq!(moves(&moved_then_removed), []);
-    }
-
-    #[test]
-    fn a_rename_is_trusted_only_when_nothing_else_happened_at_its_ends() {
-        let departed = |raw| FsEvent::Departed(path(raw));
-        let arrived = |raw| FsEvent::Arrived(path(raw));
-        let a_to_b = (path("/a"), path("/b"));
-
-        let trusted: [(&str, Vec<FsEvent>, Vec<_>); 4] = [
-            ("alone", vec![moved("/a", "/b")], vec![a_to_b.clone()]),
-            (
-                "each end announced first",
-                vec![departed("/a"), arrived("/b"), moved("/a", "/b")],
-                vec![a_to_b.clone()],
-            ),
-            (
-                "beside another rename",
-                vec![moved("/a", "/b"), moved("/c", "/d")],
-                vec![a_to_b.clone(), (path("/c"), path("/d"))],
-            ),
-            (
-                "of a directory with a change beneath it",
-                vec![moved("/a", "/b"), changed("/b/file")],
-                vec![a_to_b],
-            ),
-        ];
-        for (case, events, expected) in trusted {
-            assert_eq!(moves(&Changes::from_iter(events)), expected, "{case}");
-        }
-
-        let doubtful = [
-            ("written before", vec![changed("/a"), moved("/a", "/b")]),
-            ("written after", vec![moved("/a", "/b"), changed("/b")]),
-            ("chained", vec![moved("/a", "/b"), moved("/b", "/c")]),
-            (
-                "swapped",
-                vec![moved("/a", "/t"), moved("/b", "/a"), moved("/t", "/b")],
-            ),
-            (
-                "renamed away again",
-                vec![moved("/a", "/b"), departed("/b")],
-            ),
-            (
-                "replaced from outside",
-                vec![moved("/a", "/b"), arrived("/b")],
-            ),
-        ];
-        for (case, events) in doubtful {
-            assert_eq!(moves(&Changes::from_iter(events)), [], "{case}");
-        }
+        let changes = Changes::from_iter([changed("/a"), changed("/b"), changed("/a")]);
+        assert_eq!(touched(&changes), [path("/a"), path("/b")]);
     }
 
     #[test]
     fn lost_reports_leave_nothing_to_rely_on() {
         let mut registry = FsEventRegistry::new();
-        for event in [changed("/a"), moved("/b", "/c"), FsEvent::Overflow] {
+        for event in [changed("/a"), FsEvent::Overflow, changed("/b")] {
             registry.register(event);
         }
 
@@ -470,7 +340,6 @@ mod tests {
 
         assert!(changes.everything());
         assert!(changes.affects(|_| false));
-        assert_eq!(moves(&changes), []);
         assert!(registry.is_empty());
     }
 }

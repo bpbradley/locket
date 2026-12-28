@@ -10,7 +10,7 @@
 use crate::events::{Depth, EventHandler, FsEvent, FsEventRegistry};
 use notify::{
     Event, RecursiveMode, Result as NotifyResult, Watcher,
-    event::{EventKind, ModifyKind, RenameMode},
+    event::{EventKind, ModifyKind},
     recommended_watcher,
 };
 use serde::{Deserialize, Serialize};
@@ -242,17 +242,9 @@ fn fs_events(event: &Event) -> Vec<FsEvent> {
         EventKind::Any
         | EventKind::Create(_)
         | EventKind::Remove(_)
-        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_)) => changed(),
-        EventKind::Modify(ModifyKind::Name(mode)) => match (mode, &event.paths[..]) {
-            (RenameMode::Both, [from, to, ..]) => vec![FsEvent::Moved {
-                from: from.into(),
-                to: to.into(),
-            }],
-            (RenameMode::From, [path, ..]) => vec![FsEvent::Departed(path.into())],
-            (RenameMode::To, [path, ..]) => vec![FsEvent::Arrived(path.into())],
-            // Not every monitor can tell which end of a rename it saw.
-            _ => changed(),
-        },
+        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_)) => {
+            changed()
+        }
         _ => Vec::new(),
     }
 }
@@ -320,7 +312,7 @@ mod tests {
     use crate::path::AbsolutePath;
     use async_trait::async_trait;
     use futures::future::BoxFuture;
-    use notify::event::{CreateKind, Flag, MetadataKind};
+    use notify::event::{CreateKind, Flag, MetadataKind, RenameMode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -386,12 +378,8 @@ mod tests {
             .fold(Event::new(kind), |event, path| event.add_path(path.into()))
     }
 
-    fn rename(mode: RenameMode, paths: &[&str]) -> Event {
-        report(EventKind::Modify(ModifyKind::Name(mode)), paths)
-    }
-
     #[test]
-    fn reports_are_translated_without_guessing() {
+    fn reports_name_the_paths_to_look_at() {
         let path = AbsolutePath::new;
 
         assert_eq!(
@@ -399,23 +387,11 @@ mod tests {
             [FsEvent::Changed(path("/a"))]
         );
         assert_eq!(
-            fs_events(&rename(RenameMode::From, &["/a"])),
-            [FsEvent::Departed(path("/a"))]
-        );
-        assert_eq!(
-            fs_events(&rename(RenameMode::To, &["/b"])),
-            [FsEvent::Arrived(path("/b"))]
-        );
-        assert_eq!(
-            fs_events(&rename(RenameMode::Both, &["/a", "/b"])),
-            [FsEvent::Moved {
-                from: path("/a"),
-                to: path("/b"),
-            }]
-        );
-        assert_eq!(
-            fs_events(&rename(RenameMode::Any, &["/a"])),
-            [FsEvent::Changed(path("/a"))]
+            fs_events(&report(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &["/a", "/b"]
+            )),
+            [FsEvent::Changed(path("/a")), FsEvent::Changed(path("/b"))]
         );
         assert_eq!(
             fs_events(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),

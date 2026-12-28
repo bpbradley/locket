@@ -143,10 +143,7 @@ async fn removal_and_moves_stay_inside_the_output_root_and_prune_only_their_own_
     let moved = fx.root().join("templates/app/renamed");
     std::fs::rename(&config_tpl, &moved).unwrap();
     manager
-        .handle(&Changes::from_iter([FsEvent::Moved {
-            from: AbsolutePath::new(&config_tpl),
-            to: AbsolutePath::new(&moved),
-        }]))
+        .handle(&touched([&config_tpl, &moved]))
         .await
         .unwrap();
     std::fs::remove_file(&moved).unwrap();

@@ -105,12 +105,8 @@ async fn what_a_quiet_period_undid_is_still_looked_at() {
     let renamed = fx.root().join("templates/app/renamed");
     std::fs::rename(&second, &renamed).unwrap();
     std::fs::remove_file(&renamed).unwrap();
-    let moved = FsEvent::Moved {
-        from: AbsolutePath::new(&second),
-        to: AbsolutePath::new(&renamed),
-    };
     manager
-        .handle(&Changes::from_iter([moved, changed(&renamed)]))
+        .handle(&Changes::from_iter([changed(&second), changed(&renamed)]))
         .await
         .unwrap();
     assert!(fx.outputs().is_empty());
