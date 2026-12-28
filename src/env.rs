@@ -40,9 +40,11 @@ pub enum EnvError {
     #[error("binding error: {0}")]
     Binding(#[from] BindingError),
 
-    #[error("invalid variable name '{key}' in {file:?}: {source}")]
+    #[error("invalid name for variable {position} of {file:?}: {source}")]
     InvalidKey {
-        key: String,
+        /// Counted from 1 among the variables of the file. The name is left
+        /// out: a line of a value that spans lines can pass for a variable.
+        position: usize,
         file: std::path::PathBuf,
         #[source]
         source: EnvKeyError,
@@ -137,10 +139,11 @@ impl EnvPlan {
             let Some(content) = absence.read(path, limit)? else {
                 continue;
             };
-            for item in dotenvy::from_read_iter(content.expose_secret().as_bytes()) {
+            let items = dotenvy::from_read_iter(content.expose_secret().as_bytes());
+            for (position, item) in (1..).zip(items) {
                 let (key, value) = item.map_err(|e| syntax_error(path, e))?;
                 let key = EnvKey::new(&key).map_err(|source| EnvError::InvalidKey {
-                    key,
+                    position,
                     file: path.to_path_buf(),
                     source,
                 })?;
@@ -359,7 +362,7 @@ mod tests {
     async fn unusable_dotenv_files_are_errors_that_do_not_quote_their_content() {
         let fx = Fixture::new();
         fx.write("syntax.env", "GOOD=1\nBAD='inline-marker\n");
-        fx.write("key.env", "NOT.A.NAME=inline-marker\n");
+        fx.write("key.env", "GOOD=1\nmarker.in.name=inline-marker\n");
         fx.write("large.env", "FOO=inline-marker\n");
 
         let syntax = manager(&fx, &["@{root}/syntax.env"]).resolve().await;
@@ -370,7 +373,10 @@ mod tests {
             .await;
 
         assert!(matches!(syntax, Err(EnvError::Syntax { .. })), "{syntax:?}");
-        assert!(matches!(key, Err(EnvError::InvalidKey { .. })), "{key:?}");
+        assert!(
+            matches!(key, Err(EnvError::InvalidKey { position: 2, .. })),
+            "{key:?}"
+        );
         assert!(
             matches!(
                 large,
@@ -384,7 +390,7 @@ mod tests {
         for result in [syntax, key, large] {
             let error = result.unwrap_err();
             let report = format!("{error} {error:?}");
-            assert!(!report.contains("inline-marker"), "{report}");
+            assert!(!report.contains("marker"), "{report}");
         }
     }
 }
