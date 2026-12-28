@@ -2,6 +2,16 @@
 
 use super::*;
 
+#[test]
+fn a_volume_name_is_one_directory_name() {
+    for outside in ["", ".", "..", "a/b", "/a", "a/", "a\0"] {
+        assert!(VolumeName::new(outside).is_err(), "{outside:?}");
+    }
+    for inside in ["app", "app.v2", "...", ".hidden"] {
+        assert!(VolumeName::new(inside).is_ok(), "{inside:?}");
+    }
+}
+
 #[tokio::test]
 async fn bindings_materialize_inside_the_mountpoint() {
     let host = Host::new();

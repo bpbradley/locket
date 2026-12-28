@@ -2,8 +2,10 @@ use crate::error::LocketError;
 use nix::mount::MsFlags;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Deref;
+use std::path::Path;
 use std::str::FromStr;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -73,22 +75,18 @@ impl VolumeName {
         Ok(Self(s))
     }
 
+    /// A volume is mounted at its name beneath the runtime directory, so
+    /// the name is one directory name.
     fn validate(s: &str) -> Result<(), LocketError> {
-        if s.is_empty() {
-            return Err(LocketError::Validation(
-                "Volume name cannot be empty".into(),
-            ));
-        }
-        if s.contains('/') {
-            return Err(LocketError::Validation(format!(
-                "Volume name cannot contain slashes: '{}'",
-                s
-            )));
-        }
         if s.contains('\0') {
             return Err(LocketError::Validation(
                 "Volume name cannot contain null bytes".into(),
             ));
+        }
+        if Path::new(s).file_name() != Some(OsStr::new(s)) {
+            return Err(LocketError::Validation(format!(
+                "Volume name must be a single directory name: '{s}'"
+            )));
         }
         Ok(())
     }
