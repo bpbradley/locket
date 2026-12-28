@@ -6,7 +6,7 @@
 
 use crate::path::{AbsolutePath, CanonicalPath, PhysicalPath};
 use crate::secrets::SecretError;
-use crate::secrets::route::{Claim, Input, Placement, Routes};
+use crate::secrets::route::{Claim, Input, Placement, RouteTable};
 use crate::source::Survey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -151,7 +151,7 @@ type Claims = BTreeMap<PhysicalPath, Vec<Placement>>;
 
 #[derive(Debug)]
 pub(super) struct Registry {
-    routes: Routes,
+    routes: RouteTable,
     observed: BTreeSet<CanonicalPath>,
     outputs: BTreeMap<PhysicalPath, Output>,
     /// The destination of every tree route, with the directory it reads.
@@ -161,7 +161,7 @@ pub(super) struct Registry {
 }
 
 impl Registry {
-    pub(super) fn new(routes: Routes) -> Self {
+    pub(super) fn new(routes: RouteTable) -> Self {
         let directories = routes
             .directories()
             .map(|(place, source)| (place.clone(), source.clone()))
@@ -175,7 +175,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn routes(&self) -> &Routes {
+    pub(super) fn routes(&self) -> &RouteTable {
         &self.routes
     }
 
@@ -214,7 +214,7 @@ impl Registry {
     }
 
     /// The files a removal has not managed to delete yet.
-    pub(super) fn leftovers(&self) -> impl Iterator<Item = &AbsolutePath> {
+    pub(super) fn leftovers(&self) -> impl Iterator<Item = AbsolutePath> + '_ {
         self.outputs
             .values()
             .filter_map(|output| output.leftover.as_ref())
@@ -339,7 +339,7 @@ impl Registry {
                 match self.blocker(claims, placement) {
                     Some((blocker, relation)) => conflicts.push(Conflict {
                         blocked: placement.claim.clone(),
-                        dest: placement.dest.path().clone(),
+                        dest: placement.dest.path(),
                         blocker,
                         relation,
                     }),

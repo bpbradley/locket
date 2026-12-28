@@ -12,7 +12,7 @@ use crate::secrets::executor::{Executor, OnFailure};
 use crate::secrets::footprint::Footprint;
 use crate::secrets::registry::{Blocker, Conflict, Registry};
 use crate::secrets::resolve::Resolver;
-use crate::secrets::route::{Origin, Routes};
+use crate::secrets::route::{Route, RouteTable};
 use crate::source::Survey;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -38,25 +38,25 @@ impl InjectionPlan {
         config: SecretManagerConfig,
         also_read: impl IntoIterator<Item = &'a CanonicalPath>,
     ) -> Result<Self, SecretError> {
-        let routes = Routes::lower(&config.secrets, &config.out)?;
+        let routes = RouteTable::lower(&config.secrets, &config.out)?;
 
         let mut footprint = Footprint::default();
         // Only template directories conflict with the unused output root,
         // so without any there is no reason to look it up.
         if routes
             .iter()
-            .any(|route| matches!(route.origin(), Origin::Tree(_)))
+            .any(|route| matches!(route, Route::Tree { .. }))
         {
             footprint.reserve(&config.out)?;
         }
         for route in routes.iter() {
-            match route.origin() {
-                Origin::Tree(source) => {
+            match route {
+                Route::Tree { source, dest } => {
                     footprint.read_tree(source)?;
-                    footprint.write_tree(route.dest().place())?;
+                    footprint.write_tree(dest.place())?;
                 }
-                Origin::File(source) => footprint.read_file(source)?,
-                Origin::Inline(_) => {}
+                Route::File { source, .. } => footprint.read_file(source)?,
+                Route::Inline { .. } => {}
             }
         }
 
@@ -88,7 +88,7 @@ impl InjectionPlan {
     }
 }
 
-fn sources(routes: &Routes) -> Vec<AbsolutePath> {
+fn sources(routes: &RouteTable) -> Vec<AbsolutePath> {
     routes
         .sources()
         .into_iter()
@@ -223,10 +223,10 @@ impl EventHandler for SecretFileManager {
     fn watches(&self) -> Watches {
         let mut watches = Watches::default();
         for route in self.registry.routes().iter() {
-            match route.origin() {
-                Origin::Tree(dir) => watches.tree(dir.clone()),
-                Origin::File(file) => watches.file(file),
-                Origin::Inline(_) => {}
+            match route {
+                Route::Tree { source, .. } => watches.tree(source.clone()),
+                Route::File { source, .. } => watches.file(source),
+                Route::Inline { .. } => {}
             }
         }
         watches

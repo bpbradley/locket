@@ -4,7 +4,7 @@
 //! using temporary files and atomic renames to ensure that consumers never
 //! see partially written files. It also ensures that the destination directories
 //! exist with the correct permissions before writing.
-use crate::path::ConfinedPath;
+use crate::path::ConfinedFile;
 use clap::Args;
 use locket_derive::LayeredConfig;
 use nix::unistd::{Gid, Uid};
@@ -32,15 +32,12 @@ pub enum WriterError {
         "{link:?} is a symbolic link inside the output root {root:?}; links are not followed there"
     )]
     Unconfined { link: PathBuf, root: PathBuf },
-
-    #[error("{0:?} is not a file inside its output root")]
-    NoFileName(PathBuf),
 }
 
-/// The name of a [`ConfinedPath`] in the open directory that holds it,
+/// The name of a [`ConfinedFile`] in the open directory that holds it,
 /// reached from the root without following a link.
 struct Entry<'a> {
-    target: &'a ConfinedPath,
+    target: &'a ConfinedFile,
     dir: Dir,
     name: &'a OsStr,
     /// The handle of each directory's parent, from the root down, with the
@@ -50,7 +47,7 @@ struct Entry<'a> {
 
 impl<'a> Entry<'a> {
     /// `None` when the root or a directory on the way does not exist.
-    fn existing(target: &'a ConfinedPath) -> Result<Option<Self>, WriterError> {
+    fn existing(target: &'a ConfinedFile) -> Result<Option<Self>, WriterError> {
         match Self::descend(target, Dir::open, Dir::child) {
             Ok(entry) => Ok(Some(entry)),
             Err(WriterError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -59,20 +56,16 @@ impl<'a> Entry<'a> {
     }
 
     fn descend(
-        target: &'a ConfinedPath,
+        target: &'a ConfinedFile,
         root: impl FnOnce(&Path) -> io::Result<Dir>,
         enter: impl Fn(&Dir, &OsStr) -> io::Result<Dir>,
     ) -> Result<Self, WriterError> {
         let relative = target.relative();
-        let name = relative
-            .file_name()
-            .ok_or_else(|| WriterError::NoFileName(target.path().to_path_buf()))?;
-
         let mut dir = root(target.root())?;
         let mut descent = Vec::new();
         let mut reached = target.root().to_path_buf();
 
-        for directory in relative.parent().into_iter().flat_map(Path::iter) {
+        for directory in relative.as_path().parent().into_iter().flat_map(Path::iter) {
             reached.push(directory);
             let child = match enter(&dir, directory) {
                 Ok(child) => child,
@@ -90,7 +83,7 @@ impl<'a> Entry<'a> {
         Ok(Self {
             target,
             dir,
-            name,
+            name: relative.file_name(),
             descent,
         })
     }
@@ -101,7 +94,7 @@ impl<'a> Entry<'a> {
             _ => {}
         }
 
-        let prunable = Path::parent(self.target.path())
+        let prunable = Path::parent(&self.target.path())
             .and_then(|holder| holder.strip_prefix(keep).ok())
             .map_or(0, |between| between.iter().count());
         for (holder, directory) in self.descent.iter().rev().take(prunable) {
@@ -117,7 +110,7 @@ impl<'a> Entry<'a> {
 /// Removes the file at `target`, then the directories that leaves empty,
 /// deepest first. Pruning stops below `keep`. Neither `keep` nor the root
 /// is ever removed, and a directory that still holds anything stays.
-pub fn remove(target: &ConfinedPath, keep: &Path) -> Result<(), WriterError> {
+pub fn remove(target: &ConfinedFile, keep: &Path) -> Result<(), WriterError> {
     match Entry::existing(target)? {
         Some(entry) => entry.remove(keep),
         None => Ok(()),
@@ -247,7 +240,7 @@ impl FileWriter {
     /// This ensures that consumers never see a partially written file.
     /// Directories that are missing are created with the configured mode
     /// and owner. Directories that exist are left as they are.
-    pub fn atomic_write(&self, output: &ConfinedPath, bytes: &[u8]) -> Result<(), WriterError> {
+    pub fn atomic_write(&self, output: &ConfinedFile, bytes: &[u8]) -> Result<(), WriterError> {
         let entry = self.entry(output)?;
 
         let mut temporary = Temporary::create(&entry.dir, self.file_mode)?;
@@ -266,7 +259,7 @@ impl FileWriter {
 
     /// The entry for `target`, creating the root and every directory on the
     /// way that is missing.
-    fn entry<'a>(&self, target: &'a ConfinedPath) -> Result<Entry<'a>, WriterError> {
+    fn entry<'a>(&self, target: &'a ConfinedFile) -> Result<Entry<'a>, WriterError> {
         Entry::descend(
             target,
             |root| self.root(root),
@@ -513,8 +506,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    fn beside(path: &Path) -> ConfinedPath {
-        ConfinedPath::beside(AbsolutePath::new(path))
+    fn beside(path: &Path) -> ConfinedFile {
+        ConfinedFile::beside(AbsolutePath::new(path)).unwrap()
     }
 
     #[derive(Debug, Parser)]
@@ -608,7 +601,7 @@ mod tests {
         let owner = FsOwner::new(getuid().as_raw(), getgid().as_raw());
         let writer = FileWriter::new(FsMode::new(0o640), FsMode::new(0o750)).with_user(owner);
 
-        let secret = ConfinedPath::beneath(root.clone(), &"existing/a/b/c/secret".parse().unwrap());
+        let secret = ConfinedFile::beneath(root.clone(), "existing/a/b/c/secret".parse().unwrap());
         writer.atomic_write(&secret, b"data").unwrap();
         // A second write goes through the directories the first one made.
         writer.atomic_write(&secret, b"again").unwrap();
@@ -693,9 +686,9 @@ mod tests {
     #[test]
     fn test_writer_recursive_directory_ownership() {
         let tmp = tempfile::tempdir().unwrap();
-        let dst = ConfinedPath::beneath(
+        let dst = ConfinedFile::beneath(
             AbsolutePath::new(tmp.path()),
-            &"subdir/file".parse().unwrap(),
+            "subdir/file".parse().unwrap(),
         );
 
         let current_uid = getuid().as_raw();

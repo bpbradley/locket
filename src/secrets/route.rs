@@ -4,38 +4,32 @@
 //! Routes are built once, with the plan, and do not change after that.
 
 use crate::binding::{Binding, DestKind, FileSecret, Source};
-use crate::path::{AbsolutePath, CanonicalPath, ConfinedPath, LookupError, PhysicalPath};
+use crate::path::{
+    AbsolutePath, CanonicalPath, ConfinedDir, ConfinedFile, LookupError, PhysicalPath, RelPath,
+};
 use crate::secrets::SecretError;
 use crate::source::{ResolvedFile, ResolvedSource};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
 use std::sync::Arc;
 
 /// The position of a binding in the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RouteId(usize);
 
-/// Two destinations are the same file exactly when their places are equal,
-/// however their paths are spelled.
+/// The file a claim publishes. Two destinations are the same file exactly
+/// when their places are equal, however their paths are spelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Destination {
-    confined: ConfinedPath,
+    confined: ConfinedFile,
     place: PhysicalPath,
 }
 
 impl Destination {
-    pub(super) fn new(confined: ConfinedPath) -> Result<Self, LookupError> {
+    fn new(confined: ConfinedFile) -> Result<Self, LookupError> {
         let place = confined.root().physical()?.join(confined.relative());
         Ok(Self { confined, place })
-    }
-
-    fn child(&self, relative: &Path) -> Option<Self> {
-        Some(Self {
-            confined: self.confined.join(relative)?,
-            place: self.place.join(relative),
-        })
     }
 
     pub(super) fn place(&self) -> &PhysicalPath {
@@ -43,59 +37,106 @@ impl Destination {
     }
 
     /// The path as the configuration defines it.
-    pub(super) fn path(&self) -> &AbsolutePath {
+    pub(super) fn path(&self) -> AbsolutePath {
         self.confined.path()
     }
 
-    pub(super) fn confined(&self) -> &ConfinedPath {
+    pub(super) fn confined(&self) -> &ConfinedFile {
         &self.confined
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) enum Origin {
-    Inline(Arc<str>),
-    File(CanonicalPath),
-    /// Every regular file beneath a directory.
-    Tree(CanonicalPath),
+/// The directory a tree route fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Directory {
+    confined: ConfinedDir,
+    place: PhysicalPath,
 }
 
-/// Inline text can hold secret material, so it never reaches debug output.
-impl fmt::Debug for Origin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Inline(_) => f.write_str("Inline(<redacted>)"),
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Tree(path) => f.debug_tuple("Tree").field(path).finish(),
+impl Directory {
+    fn new(confined: ConfinedDir) -> Result<Self, LookupError> {
+        let root = confined.root().physical()?;
+        let place = match confined.relative() {
+            Some(relative) => root.join(relative),
+            None => root,
+        };
+        Ok(Self { confined, place })
+    }
+
+    /// Where the file at `relative` in the source directory goes.
+    fn file(&self, relative: &RelPath) -> Destination {
+        Destination {
+            confined: self.confined.file(relative),
+            place: self.place.join(relative),
         }
+    }
+
+    pub(super) fn place(&self) -> &PhysicalPath {
+        &self.place
     }
 }
 
 #[derive(Debug)]
-pub(super) struct Route {
-    origin: Origin,
-    /// The file an inline or file route writes, or the directory a tree
-    /// route fills.
-    dest: Destination,
+pub(super) enum Route {
+    Inline {
+        input: Inline,
+        dest: Destination,
+    },
+    File {
+        source: CanonicalPath,
+        dest: Destination,
+    },
+    /// Every regular file beneath `source`, at the same relative path in
+    /// `dest`.
+    Tree {
+        source: CanonicalPath,
+        dest: Directory,
+    },
 }
 
 impl Route {
-    pub(super) fn origin(&self) -> &Origin {
-        &self.origin
+    fn inline(route: RouteId, text: &str, dest: ConfinedFile) -> Result<Self, LookupError> {
+        Ok(Self::Inline {
+            input: Inline {
+                route,
+                text: Arc::from(text),
+            },
+            dest: Destination::new(dest)?,
+        })
     }
 
-    pub(super) fn dest(&self) -> &Destination {
-        &self.dest
+    fn file(file: ResolvedFile, dest: ConfinedFile) -> Result<Self, LookupError> {
+        Ok(Self::File {
+            source: file.into_path(),
+            dest: Destination::new(dest)?,
+        })
+    }
+
+    /// The file it writes or the directory it fills.
+    fn place(&self) -> &PhysicalPath {
+        match self {
+            Self::Inline { dest, .. } | Self::File { dest, .. } => dest.place(),
+            Self::Tree { dest, .. } => dest.place(),
+        }
     }
 
     /// Whether both routes publish the same content at the same place.
     fn repeats(&self, other: &Self) -> bool {
-        self.origin == other.origin && self.dest.place == other.dest.place
+        let same_content = match (self, other) {
+            (Self::Inline { input, .. }, Self::Inline { input: other, .. }) => {
+                input.text == other.text
+            }
+            (Self::File { source, .. }, Self::File { source: other, .. })
+            | (Self::Tree { source, .. }, Self::Tree { source: other, .. }) => source == other,
+            _ => false,
+        };
+        same_content && self.place() == other.place()
     }
 }
 
 /// Each inline binding is an input of its own, whatever its text, so the
-/// route identifies it.
+/// route identifies it. The text can hold secret material, so it never
+/// reaches debug output.
 #[derive(Clone)]
 pub(super) struct Inline {
     route: RouteId,
@@ -169,53 +210,53 @@ pub(super) struct Placement {
 /// The distinct routes of a configuration, each under the position of the
 /// first binding that asked for it.
 #[derive(Debug)]
-pub(super) struct Routes(BTreeMap<RouteId, Route>);
+pub(super) struct RouteTable(BTreeMap<RouteId, Route>);
 
-impl Routes {
+impl RouteTable {
     /// A binding that repeats an earlier one adds nothing, which can only be
     /// told once both destinations are settled.
     pub(super) fn lower(secrets: &[FileSecret], out: &AbsolutePath) -> Result<Self, SecretError> {
-        let root = || ConfinedPath::root_dir(out.clone());
         let mut routes: BTreeMap<RouteId, Route> = BTreeMap::new();
 
         for (position, secret) in secrets.iter().enumerate() {
-            let (origin, dest) = match secret.binding() {
+            let id = RouteId(position);
+            let route = match secret.binding() {
                 Binding::Bound {
                     dst,
                     src: Source::Inline(template),
-                } => (
-                    Origin::Inline(Arc::from(template.as_str())),
-                    dst.as_file(out),
-                ),
+                } => Route::inline(id, template, dst.as_file(out)?)?,
                 Binding::Bound {
                     dst,
                     src: Source::Disk(path),
                 } => match ResolvedSource::find(path)? {
-                    ResolvedSource::Directory(dir) => {
-                        (Origin::Tree(dir.into_path()), dst.as_dir(out))
-                    }
+                    ResolvedSource::Directory(dir) => Route::Tree {
+                        source: dir.into_path(),
+                        dest: Directory::new(dst.as_dir(out))?,
+                    },
                     ResolvedSource::File(file) => {
                         let dest = match dst.kind() {
-                            DestKind::File => dst.as_file(out),
+                            DestKind::File => dst.as_file(out)?,
                             DestKind::Dir => named_in(&dst.as_dir(out), &file)?,
                         };
-                        (Origin::File(file.into_path()), dest)
+                        Route::file(file, dest)?
                     }
                 },
-                Binding::Anonymous(path) => match ResolvedSource::find(path)? {
-                    ResolvedSource::Directory(dir) => (Origin::Tree(dir.into_path()), root()),
-                    ResolvedSource::File(file) => {
-                        let dest = named_in(&root(), &file)?;
-                        (Origin::File(file.into_path()), dest)
+                Binding::Anonymous(path) => {
+                    let root = ConfinedDir::new(out.clone());
+                    match ResolvedSource::find(path)? {
+                        ResolvedSource::Directory(dir) => Route::Tree {
+                            source: dir.into_path(),
+                            dest: Directory::new(root)?,
+                        },
+                        ResolvedSource::File(file) => {
+                            let dest = named_in(&root, &file)?;
+                            Route::file(file, dest)?
+                        }
                     }
-                },
-            };
-            let route = Route {
-                origin,
-                dest: Destination::new(dest)?,
+                }
             };
             if !routes.values().any(|earlier| route.repeats(earlier)) {
-                routes.insert(RouteId(position), route);
+                routes.insert(id, route);
             }
         }
         Ok(Self(routes))
@@ -231,9 +272,9 @@ impl Routes {
 
     pub(super) fn sources(&self) -> BTreeSet<&CanonicalPath> {
         self.iter()
-            .filter_map(|route| match &route.origin {
-                Origin::File(source) | Origin::Tree(source) => Some(source),
-                Origin::Inline(_) => None,
+            .filter_map(|route| match route {
+                Route::File { source, .. } | Route::Tree { source, .. } => Some(source),
+                Route::Inline { .. } => None,
             })
             .collect()
     }
@@ -248,10 +289,10 @@ impl Routes {
             .filter(|source| source.as_path() != changed.as_path() && source.starts_with(&changed))
             .map(|source| source.clone().into())
             .collect();
-        let read = self.iter().any(|route| match &route.origin {
-            Origin::File(source) => source.as_path() == changed.as_path(),
-            Origin::Tree(source) => changed.starts_with(source),
-            Origin::Inline(_) => false,
+        let read = self.iter().any(|route| match route {
+            Route::File { source, .. } => source.as_path() == changed.as_path(),
+            Route::Tree { source, .. } => changed.starts_with(source),
+            Route::Inline { .. } => false,
         });
 
         let mut affected = beneath;
@@ -263,20 +304,16 @@ impl Routes {
 
     /// The claims that hold whatever is on disk: one per inline binding.
     pub(super) fn standing(&self) -> impl Iterator<Item = Placement> {
-        self.identified()
-            .filter_map(|(id, route)| match &route.origin {
-                Origin::Inline(text) => {
-                    let input = Input::Inline(Inline {
-                        route: id,
-                        text: text.clone(),
-                    });
-                    Some(Placement {
-                        claim: Claim { route: id, input },
-                        dest: route.dest.clone(),
-                    })
-                }
-                Origin::File(_) | Origin::Tree(_) => None,
-            })
+        self.iter().filter_map(|route| match route {
+            Route::Inline { input, dest } => Some(Placement {
+                claim: Claim {
+                    route: input.route,
+                    input: Input::Inline(input.clone()),
+                },
+                dest: dest.clone(),
+            }),
+            Route::File { .. } | Route::Tree { .. } => None,
+        })
     }
 
     /// A route that names the file itself beats every directory route. Among
@@ -292,8 +329,12 @@ impl Routes {
 
         let exact: Vec<_> = self
             .identified()
-            .filter(|(_, route)| matches!(&route.origin, Origin::File(file) if file == source))
-            .map(|(id, route)| placed(id, route.dest.clone()))
+            .filter_map(|(id, route)| match route {
+                Route::File { source: file, dest } if file == source => {
+                    Some(placed(id, dest.clone()))
+                }
+                _ => None,
+            })
             .collect();
         if !exact.is_empty() {
             return exact;
@@ -301,13 +342,13 @@ impl Routes {
 
         let holding: Vec<_> = self
             .identified()
-            .filter_map(|(id, route)| match &route.origin {
-                Origin::Tree(root) => source
+            .filter_map(|(id, route)| match route {
+                Route::Tree { source: root, dest } => source
                     .strip_prefix(root)
                     .ok()
-                    .filter(|relative| !relative.as_os_str().is_empty())
-                    .map(|relative| (id, route, root, relative)),
-                Origin::Inline(_) | Origin::File(_) => None,
+                    .and_then(|relative| RelPath::try_from(relative).ok())
+                    .map(|relative| (id, dest, root, relative)),
+                Route::Inline { .. } | Route::File { .. } => None,
             })
             .collect();
         let Some(deepest) = holding
@@ -321,9 +362,7 @@ impl Routes {
         holding
             .into_iter()
             .filter(|(_, _, root, _)| root.as_os_str().len() == deepest)
-            .filter_map(|(id, route, _, relative)| {
-                route.dest.child(relative).map(|dest| placed(id, dest))
-            })
+            .map(|(id, dest, _, relative)| placed(id, dest.file(&relative)))
             .collect()
     }
 
@@ -333,17 +372,16 @@ impl Routes {
     pub(super) fn keep(&self, route: RouteId) -> AbsolutePath {
         // Ids are only ever handed out by this collection, for its own
         // routes.
-        let route = &self.0[&route];
-        let dest = &route.dest;
-        if matches!(route.origin, Origin::Tree(_)) {
-            return dest.path().clone();
-        }
+        let dest = match &self.0[&route] {
+            Route::Tree { dest, .. } => return dest.confined.path(),
+            Route::Inline { dest, .. } | Route::File { dest, .. } => dest,
+        };
 
         let root = dest.confined.root();
         dest.place
             .as_path()
             .ancestors()
-            .zip(dest.confined.relative().ancestors())
+            .zip(dest.confined.relative().as_path().ancestors())
             .skip(1)
             .find(|(place, _)| {
                 self.directories()
@@ -354,24 +392,26 @@ impl Routes {
 
     /// The directory every tree route fills, with the directory it reads.
     pub(super) fn directories(&self) -> impl Iterator<Item = (&PhysicalPath, &CanonicalPath)> {
-        self.iter().filter_map(|route| match &route.origin {
-            Origin::Tree(source) => Some((&route.dest.place, source)),
-            Origin::Inline(_) | Origin::File(_) => None,
+        self.iter().filter_map(|route| match route {
+            Route::Tree { source, dest } => Some((dest.place(), source)),
+            Route::Inline { .. } | Route::File { .. } => None,
         })
     }
 }
 
 /// `file` inside `dir`, under the name it was configured with.
-fn named_in(dir: &ConfinedPath, file: &ResolvedFile) -> Result<ConfinedPath, SecretError> {
+fn named_in(dir: &ConfinedDir, file: &ResolvedFile) -> Result<ConfinedFile, SecretError> {
     let name = file.name()?;
-    dir.join(Path::new(name)).ok_or_else(|| {
+    let name: RelPath = name.parse().map_err(|_| {
         SecretError::Parse(format!("Could not derive a valid filename from {name:?}"))
-    })
+    })?;
+    Ok(dir.file(&name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn lowering_settles_every_destination() {
@@ -399,12 +439,9 @@ mod tests {
         .map(|s| s.parse().unwrap())
         .collect();
 
-        let routes = Routes::lower(&secrets, &out).unwrap();
+        let routes = RouteTable::lower(&secrets, &out).unwrap();
 
-        let dests: Vec<&Path> = routes
-            .iter()
-            .map(|route| route.dest().place().as_path())
-            .collect();
+        let dests: Vec<&Path> = routes.iter().map(|route| route.place().as_path()).collect();
         assert_eq!(
             dests,
             [
@@ -416,6 +453,18 @@ mod tests {
                 "/out",
             ]
             .map(Path::new)
+        );
+    }
+
+    #[test]
+    fn the_filesystem_root_cannot_be_a_file() {
+        let secrets: Vec<FileSecret> = vec!["/.=text".parse().unwrap()];
+
+        let refused = RouteTable::lower(&secrets, &AbsolutePath::new("/out"));
+
+        assert!(
+            matches!(refused, Err(SecretError::Binding(_))),
+            "{refused:?}"
         );
     }
 
@@ -442,11 +491,11 @@ mod tests {
         .map(|s| s.parse().unwrap())
         .collect();
 
-        let routes = Routes::lower(&secrets, &AbsolutePath::new("/out")).unwrap();
+        let routes = RouteTable::lower(&secrets, &AbsolutePath::new("/out")).unwrap();
 
         let kept: Vec<(usize, &Path)> = routes
             .identified()
-            .map(|(id, route)| (id.0, route.dest().place().as_path()))
+            .map(|(id, route)| (id.0, route.place().as_path()))
             .collect();
         assert_eq!(
             kept,

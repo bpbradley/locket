@@ -99,6 +99,7 @@ impl LocketExitCode {
             SecretError::Overwrite { .. } => sysexits::ExitCode::Usage.into(),
             SecretError::NoBindings => sysexits::ExitCode::Usage.into(),
             SecretError::Lookup(_) => sysexits::ExitCode::IoErr.into(),
+            SecretError::Binding(_) => sysexits::ExitCode::Usage.into(),
             SecretError::Parse(_) => sysexits::ExitCode::DataErr.into(),
             SecretError::Write(_) => sysexits::ExitCode::IoErr.into(),
         }

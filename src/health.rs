@@ -5,7 +5,7 @@
 //!
 //! The path is the user's choice and nothing else checks it, so the file
 //! guards itself: only a marker is ever replaced or removed.
-use crate::path::{AbsolutePath, ConfinedPath, PathError};
+use crate::path::{AbsolutePath, ConfinedFile, PathError};
 use crate::write::{FileWriter, FsMode, WriterError};
 use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
@@ -82,13 +82,16 @@ impl StatusFile {
     /// Creates the marker or replaces an earlier one. Anything else at the
     /// path is an error, so a mistaken path never costs a file.
     pub fn mark_ready(&self) -> Result<(), HealthError> {
+        let occupied = || HealthError::Occupied(self.0.clone());
         if self.occupied() {
-            return Err(HealthError::Occupied(self.0.clone()));
+            return Err(occupied());
         }
+        // Only `/` names no file, and a directory is never a marker.
+        let marker = ConfinedFile::beside(self.0.clone()).map_err(|_| occupied())?;
         // Other users run the healthcheck, so the file and the directories
         // made for it stay readable.
         let writer = FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
-        writer.atomic_write(&ConfinedPath::beside(self.0.clone()), MARKER)?;
+        writer.atomic_write(&marker, MARKER)?;
         Ok(())
     }
 

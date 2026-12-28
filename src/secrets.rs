@@ -79,6 +79,9 @@ pub enum SecretError {
     #[error(transparent)]
     Lookup(#[from] crate::path::LookupError),
 
+    #[error(transparent)]
+    Binding(#[from] crate::binding::BindingError),
+
     #[error("parse error: {0}")]
     Parse(String),
 

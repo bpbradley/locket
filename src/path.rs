@@ -7,6 +7,7 @@
 
 use crate::secrets::SecretError;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -51,6 +52,9 @@ pub enum PathError {
 
     #[error("path is not valid UTF-8")]
     NotUtf8,
+
+    #[error("path names no file")]
+    NoFileName,
 
     #[error("relative path cannot be anchored, the working directory is unavailable: {0}")]
     WorkingDir(std::io::ErrorKind),
@@ -186,63 +190,93 @@ impl From<CanonicalPath> for AbsolutePath {
     }
 }
 
-/// A path together with the directory it must stay inside.
+/// A file together with the directory it must stay inside.
 ///
 /// The root is trusted as configured, links included. Nothing beneath it
-/// is trusted. whoever acts on the path walks down from the root and never through
-/// a symbolic link.
+/// is trusted. Whoever acts on the file walks down from the root and never
+/// through a symbolic link.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ConfinedPath {
+pub struct ConfinedFile {
     root: AbsolutePath,
-    path: AbsolutePath,
+    relative: RelPath,
 }
 
-impl ConfinedPath {
-    pub fn root_dir(root: AbsolutePath) -> Self {
-        Self {
-            path: root.clone(),
-            root,
-        }
+impl ConfinedFile {
+    pub fn beneath(root: AbsolutePath, relative: RelPath) -> Self {
+        Self { root, relative }
     }
 
-    pub fn beneath(root: AbsolutePath, relative: &RelPath) -> Self {
-        Self {
-            path: root.join(relative),
-            root,
-        }
-    }
-
-    /// An exact path, confined to the directory that holds it.
-    pub fn beside(path: AbsolutePath) -> Self {
-        Self {
-            root: path.parent().unwrap_or_else(|| path.clone()),
-            path,
-        }
-    }
-
-    /// `None` unless every component of `relative` is an ordinary name.
-    pub fn join(&self, relative: &Path) -> Option<Self> {
-        relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-            .then(|| Self {
-                root: self.root.clone(),
-                path: self.path.join(relative),
-            })
+    /// An exact path, confined to the directory that holds it. Only `/`
+    /// has no such directory.
+    pub fn beside(path: AbsolutePath) -> Result<Self, PathError> {
+        let (Some(root), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(PathError::NoFileName);
+        };
+        let relative = RelPath::try_from(Path::new(name))?;
+        Ok(Self { root, relative })
     }
 
     pub fn root(&self) -> &AbsolutePath {
         &self.root
     }
 
-    pub fn path(&self) -> &AbsolutePath {
-        &self.path
+    pub fn relative(&self) -> &RelPath {
+        &self.relative
     }
 
-    pub fn relative(&self) -> &Path {
-        self.path
-            .strip_prefix(&self.root)
-            .expect("every constructor keeps the path at or beneath its root")
+    pub fn path(&self) -> AbsolutePath {
+        self.root.join(&self.relative)
+    }
+}
+
+/// A directory under the rule of [`ConfinedFile`]: the root itself, or a
+/// directory beneath it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfinedDir {
+    root: AbsolutePath,
+    /// `None` for the root itself.
+    relative: Option<RelPath>,
+}
+
+impl ConfinedDir {
+    /// A directory that is its own root.
+    pub fn new(root: AbsolutePath) -> Self {
+        Self {
+            root,
+            relative: None,
+        }
+    }
+
+    pub fn beneath(root: AbsolutePath, relative: RelPath) -> Self {
+        Self {
+            root,
+            relative: Some(relative),
+        }
+    }
+
+    pub fn file(&self, relative: &RelPath) -> ConfinedFile {
+        ConfinedFile {
+            root: self.root.clone(),
+            relative: match &self.relative {
+                Some(dir) => dir.join(relative),
+                None => relative.clone(),
+            },
+        }
+    }
+
+    pub fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    pub fn relative(&self) -> Option<&RelPath> {
+        self.relative.as_ref()
+    }
+
+    pub fn path(&self) -> AbsolutePath {
+        match &self.relative {
+            Some(relative) => self.root.join(relative),
+            None => self.root.clone(),
+        }
     }
 }
 
@@ -281,7 +315,7 @@ impl PhysicalPath {
     }
     /// Where a confined write to `relative` lands, since such a write follows
     /// no link on the way.
-    pub(crate) fn join(&self, relative: &Path) -> Self {
+    pub(crate) fn join(&self, relative: &RelPath) -> Self {
         Self(self.0.join(relative))
     }
 }
@@ -362,15 +396,31 @@ impl RelPath {
     pub fn into_inner(self) -> PathBuf {
         self.0
     }
+    pub fn join(&self, relative: &RelPath) -> Self {
+        Self(self.0.join(&relative.0))
+    }
+    pub fn file_name(&self) -> &OsStr {
+        self.0
+            .file_name()
+            .expect("a relative path is never empty and holds only names")
+    }
 }
 
 impl FromStr for RelPath {
     type Err = PathError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        well_formed(Path::new(s))?;
+        Self::try_from(Path::new(s))
+    }
+}
+
+impl TryFrom<&Path> for RelPath {
+    type Error = PathError;
+
+    fn try_from(path: &Path) -> Result<Self, Self::Error> {
+        well_formed(path)?;
         let mut cleaned = PathBuf::new();
-        for component in Path::new(s).components() {
+        for component in path.components() {
             match component {
                 Component::Normal(part) => cleaned.push(part),
                 Component::CurDir => {}

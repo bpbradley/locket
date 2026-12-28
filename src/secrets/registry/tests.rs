@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 
 fn registry(fx: &Fixture, bindings: &[&str]) -> Registry {
     let config = fx.config(bindings);
-    let mut registry = Registry::new(Routes::lower(&config.secrets, &config.out).unwrap());
+    let mut registry = Registry::new(RouteTable::lower(&config.secrets, &config.out).unwrap());
     look(&mut registry, fx, "templates");
     registry
 }
@@ -40,7 +40,7 @@ struct Planned {
 }
 
 fn planned(fx: &Fixture, changes: &ChangeSet) -> Planned {
-    let dest = |placement: &Placement| beneath_root(placement.dest.path(), fx.out());
+    let dest = |placement: &Placement| beneath_root(&placement.dest.path(), fx.out());
     Planned {
         removed: changes
             .removals
@@ -83,7 +83,7 @@ fn owners(registry: &Registry, fx: &Fixture) -> Vec<(String, String)> {
         .filter_map(|output| output.owner.as_ref())
         .map(|owner| {
             (
-                beneath_root(owner.placement.dest.path(), fx.out()),
+                beneath_root(&owner.placement.dest.path(), fx.out()),
                 source(fx, &owner.placement.claim.input),
             )
         })
@@ -155,7 +155,7 @@ fn ownership_does_not_depend_on_binding_or_scan_order() {
         looks.rotate_left(turn);
 
         let config = fx.config(&bindings);
-        let mut registry = Registry::new(Routes::lower(&config.secrets, &config.out).unwrap());
+        let mut registry = Registry::new(RouteTable::lower(&config.secrets, &config.out).unwrap());
         for path in looks {
             look(&mut registry, &fx, path);
         }
