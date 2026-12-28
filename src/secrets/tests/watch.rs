@@ -104,6 +104,29 @@ async fn a_tree_of_many_directories_is_watched_without_holding_up_the_monitor() 
 }
 
 #[tokio::test]
+async fn a_directory_also_reached_through_links_is_reported_under_its_own_name() {
+    let fx = Fixture::new();
+    // Which name a monitor that follows links reports depends on the
+    // order the directory lists its entries in, so there are links made
+    // before and after the directory they lead to.
+    let app = fx.root().join("templates/app");
+    let link = |name: &str| std::os::unix::fs::symlink("real", app.join(name)).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    link("before");
+    fx.template("app/real/first", "first");
+    link("after");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    watched(manager, async {
+        fx.template("app/real/second", "second");
+        wait_for_content(&fx.out().join("real/second"), Some("second")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_real_monitor_reports_what_a_quiet_period_undid() {
     let fx = Fixture::new();
     let first = fx.template("app/first", "{{ test:user }}");

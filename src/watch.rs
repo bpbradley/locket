@@ -9,9 +9,8 @@
 
 use crate::events::{Depth, EventHandler, FsEvent, FsEventRegistry};
 use notify::{
-    Event, RecursiveMode, Result as NotifyResult, Watcher,
+    Config, Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher,
     event::{EventKind, ModifyKind},
-    recommended_watcher,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -133,7 +132,10 @@ impl<H: EventHandler> FsWatcher<H> {
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
         let (inbox, mut reports) = queue(QUEUE);
-        let mut watcher = recommended_watcher(move |report| inbox.leave(report))?;
+        // A directory reached through a link would be reported under the
+        // link's name, and nothing beneath a tree is read through a link.
+        let config = Config::default().with_follow_symlinks(false);
+        let mut watcher = RecommendedWatcher::new(move |report| inbox.leave(report), config)?;
         let watches = self.handler.watches();
         for (path, depth) in watches.targets() {
             if !path.exists() {
