@@ -15,6 +15,7 @@ use crate::secrets::resolve::Resolver;
 use crate::secrets::route::{Route, RouteTable};
 use crate::source::Survey;
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -109,13 +110,26 @@ pub(super) const REMOVAL_RETRIES: [Duration; 4] = [
 /// timer, because nothing may happen on disk to prompt another look.
 #[derive(Debug, Default)]
 struct Backoff {
+    /// The files the attempts are for.
+    stuck: BTreeSet<AbsolutePath>,
     spent: usize,
     due: Option<Instant>,
 }
 
 impl Backoff {
-    /// Keeps an attempt that is already scheduled.
-    fn schedule(&mut self) {
+    /// Takes the files that are still in the way. One that was not among
+    /// them before starts the attempts over, so every failed removal gets
+    /// all of them. Otherwise an attempt that is already scheduled is kept.
+    fn follow(&mut self, stuck: BTreeSet<AbsolutePath>) {
+        if stuck.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if !stuck.is_subset(&self.stuck) {
+            self.spent = 0;
+            self.due = None;
+        }
+        self.stuck = stuck;
         if self.due.is_none() {
             self.due = REMOVAL_RETRIES
                 .get(self.spent)
@@ -194,11 +208,7 @@ impl SecretFileManager {
             self.registry.record(outcome);
         }
 
-        if self.registry.leftovers().next().is_some() {
-            self.backoff.schedule();
-        } else {
-            self.backoff = Backoff::default();
-        }
+        self.backoff.follow(self.registry.leftovers().collect());
         report.failure.map_or(Ok(()), Err)
     }
 }

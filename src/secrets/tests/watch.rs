@@ -200,3 +200,41 @@ async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source
     assert_eq!(fx.outputs(), tree([("app/second", "returned")]));
     assert_eq!(manager.retry_at(), None);
 }
+
+#[tokio::test]
+async fn a_later_failed_removal_gets_attempts_of_its_own() {
+    let fx = Fixture::new();
+    let first = fx.template("app/first", "{{ test:user }}");
+    let other = fx.template("web/other", "{{ test:pass }}");
+    let mut manager = SecretFileManager::new(
+        fx.config(&["app/=@{root}/templates/app/", "web/=@{root}/templates/web/"]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    // A link in place of an output directory makes every removal in it
+    // fail.
+    let aside = |name: &str| fx.root().join(format!("{name}-aside"));
+    let block = |name: &str| {
+        std::fs::rename(fx.out().join(name), aside(name)).unwrap();
+        std::os::unix::fs::symlink(aside(name), fx.out().join(name)).unwrap();
+    };
+
+    block("app");
+    std::fs::remove_file(&first).unwrap();
+    manager.handle(&touched([&first])).await.unwrap();
+    while manager.retry_at().is_some() {
+        manager.retry().await.unwrap();
+    }
+
+    block("web");
+    std::fs::remove_file(&other).unwrap();
+    manager.handle(&touched([&other])).await.unwrap();
+    assert!(manager.retry_at().is_some());
+
+    std::fs::remove_file(fx.out().join("web")).unwrap();
+    std::fs::rename(aside("web"), fx.out().join("web")).unwrap();
+    manager.retry().await.unwrap();
+    assert!(!fx.out().join("web/other").exists());
+}
