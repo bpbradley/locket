@@ -12,6 +12,19 @@ fn a_volume_name_is_one_directory_name() {
     }
 }
 
+#[test]
+fn a_size_is_handed_to_the_kernel_in_bytes() {
+    let config = MountConfig {
+        size: MemSize::from_kb(512),
+        ..MountConfig::default()
+    };
+    assert!(
+        tmpfs_options(&config).starts_with("size=524288,"),
+        "{}",
+        tmpfs_options(&config)
+    );
+}
+
 #[tokio::test]
 async fn bindings_materialize_inside_the_mountpoint() {
     let host = Host::new();

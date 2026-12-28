@@ -39,6 +39,12 @@ where
         .map_err(|e| PluginError::Internal(format!("Join error: {e}")))
 }
 
+/// The size is given in plain bytes: the kernel takes `k`, `m` and `g`
+/// after the number and refuses anything else
+pub(super) fn tmpfs_options(config: &MountConfig) -> String {
+    format!("size={},mode={}", config.size.bytes, config.mode)
+}
+
 #[async_trait]
 impl Mounter for TmpfsMounter {
     async fn mount(&self, target: &AbsolutePath, config: &MountConfig) -> Result<(), PluginError> {
@@ -50,7 +56,7 @@ impl Mounter for TmpfsMounter {
 
         let target = target.clone();
         let flags: MsFlags = config.flags.clone().into();
-        let data = format!("size={},mode={}", config.size, config.mode);
+        let data = tmpfs_options(config);
 
         blocking(move || {
             mount(

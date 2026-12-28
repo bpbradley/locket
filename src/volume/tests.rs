@@ -8,7 +8,7 @@ use super::api::CreateRequest;
 use super::config::{MountConfig, VolumeArgs};
 use super::driver::VolumeDriver;
 use super::error::PluginError;
-use super::mount::Mounter;
+use super::mount::{Mounter, tmpfs_options};
 use super::providers::ProviderSource;
 use super::registry::VolumeRegistry;
 use super::types::{DockerOptions, MountId, VolumeName};
