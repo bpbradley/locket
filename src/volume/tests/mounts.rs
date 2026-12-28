@@ -38,7 +38,7 @@ async fn bindings_materialize_inside_the_mountpoint() {
             host.options(&[
                 ("secret.db/password", "{{ test:key }}"),
                 ("secret.certs/", "@{root}/templates/cert.pem"),
-                ("secret", "@{root}/templates/token"),
+                ("secret.token", "@{root}/templates/token"),
             ]),
         )
         .await

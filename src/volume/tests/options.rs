@@ -46,6 +46,56 @@ async fn creation_rejects_options_that_cannot_be_provisioned_safely() {
 }
 
 #[tokio::test]
+async fn a_secret_option_keeps_its_destination_and_its_source_apart() {
+    let host = Host::new();
+    host.fx.template("token", "{{ test:key }}");
+    let registry = host.start().await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[
+                // Joined into one text, these would be read as a file
+                // named `key=inline-marker` and as `a` holding `b=text`.
+                ("secret.@key", "inline-marker"),
+                ("secret.a=b", "text"),
+                ("secret.from-disk", "@{root}/templates/token"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let mountpoint = registry.mount(&app, &mount_id()).await.unwrap();
+
+    assert_eq!(
+        Fixture::tree(&mountpoint),
+        tree([
+            ("@key", "inline-marker"),
+            ("a=b", "text"),
+            ("from-disk", "value"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_option_is_a_value_or_named_entries_never_both() {
+    let host = Host::new();
+    let registry = host.start().await;
+
+    let error = registry
+        .create(
+            name("app"),
+            host.options(&[("secret", "a=inline-marker"), ("secret.b", "inline-marker")]),
+        )
+        .await
+        .expect_err("one option cannot be both text and a table")
+        .to_string();
+
+    assert!(error.contains("'secret.<name>'"), "{error}");
+    assert!(!error.contains("inline-marker"), "{error}");
+}
+
+#[tokio::test]
 async fn a_source_that_does_not_exist_yet_fails_the_mount_not_the_creation() {
     let host = Host::new();
     let registry = host.start().await;

@@ -157,7 +157,7 @@ impl TryFrom<&DockerOptions> for VolumeArgs {
     type Error = LocketError;
 
     fn try_from(opts: &DockerOptions) -> Result<Self, Self::Error> {
-        let json_val = expand_docker_options(opts);
+        let json_val = nested(opts)?;
 
         let args: VolumeArgs = serde_json::from_value(json_val).map_err(|e| {
             LocketError::Config(format!("Invalid volume configuration: {}", e).into())
@@ -167,32 +167,37 @@ impl TryFrom<&DockerOptions> for VolumeArgs {
     }
 }
 
-fn expand_docker_options(opts: &DockerOptions) -> Value {
-    let mut root = Map::new();
+/// Docker options are flat, so a dotted key stands for an entry of a table:
+/// `secret.name=value` is the entry `name` of the table `secret`. Only the
+/// first dot splits, which leaves the name free to hold dots of its own.
+///
+/// An option is a value or a table, never both.
+fn nested(opts: &DockerOptions) -> Result<Value, LocketError> {
+    let mut root: Map<String, Value> = opts
+        .into_iter()
+        .filter(|(key, _)| !key.contains('.'))
+        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+        .collect();
 
-    for (k, v) in opts {
-        let (key, val) = if let Some((prefix, remainder)) = k.split_once('.') {
-            (prefix, format!("{}={}", remainder, v))
-        } else {
-            (k.as_str(), v.clone())
+    for (key, value) in opts {
+        let Some((table, name)) = key.split_once('.') else {
+            continue;
         };
-
-        match root.entry(key.to_string()) {
-            serde_json::map::Entry::Vacant(e) => {
-                e.insert(Value::String(val));
-            }
-            serde_json::map::Entry::Occupied(mut e) => {
-                let mut list = match e.get_mut().take() {
-                    Value::Array(vec) => vec,
-                    other => vec![other],
-                };
-                list.push(Value::String(val));
-                e.insert(Value::Array(list));
-            }
-        }
+        let entries = root
+            .entry(table)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(entries) = entries else {
+            return Err(LocketError::Config(
+                format!(
+                    "option '{table}' is given both as a value and as '{table}.<name>' entries"
+                )
+                .into(),
+            ));
+        };
+        entries.insert(name.to_string(), Value::String(value.clone()));
     }
 
-    Value::Object(root)
+    Ok(Value::Object(root))
 }
 
 pub fn parse_bool_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
