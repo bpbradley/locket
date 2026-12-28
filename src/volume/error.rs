@@ -19,9 +19,6 @@ pub enum PluginError {
     #[error("volume not found")]
     NotFound,
 
-    #[error("volume in use")]
-    InUse,
-
     #[error("internal error: {0}")]
     Internal(String),
 

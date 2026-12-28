@@ -89,6 +89,8 @@ struct FakeProviders {
     provider: Arc<MockProvider>,
     requests: AtomicUsize,
     unavailable: AtomicBool,
+    /// While set, a request for a provider never returns.
+    stalled: AtomicBool,
 }
 
 impl FakeProviders {
@@ -101,6 +103,9 @@ impl FakeProviders {
 impl ProviderSource for FakeProviders {
     async fn provider(&self, _: &ProviderArgs) -> Result<Arc<dyn SecretsProvider>, LocketError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(ProviderError::Network("provider unavailable".into()).into());
         }
@@ -125,6 +130,7 @@ impl Host {
                 provider: Arc::new(MockProvider::new([("test:key", "value")])),
                 requests: AtomicUsize::new(0),
                 unavailable: AtomicBool::new(false),
+                stalled: AtomicBool::new(false),
             }),
         }
     }

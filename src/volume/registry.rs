@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -51,7 +51,6 @@ struct ActiveResources {
 /// a filesystem is mounted: a mount can outlive the plugin process.
 enum VolumeLifecycle {
     Idle,
-    Provisioning(watch::Sender<()>),
     Ready(ActiveResources),
 }
 
@@ -302,40 +301,18 @@ impl VolumeRegistry {
     async fn attach(&self, name: &VolumeName, id: &MountId) -> Result<Attached, PluginError> {
         let vol_arc = self.find(name).await?;
 
-        loop {
-            let mut vol = vol_arc.write().await;
-
-            match &vol.state {
-                VolumeLifecycle::Ready(_) => {}
-
-                VolumeLifecycle::Provisioning(tx) => {
-                    let mut rx = tx.subscribe();
-                    drop(vol);
-                    let _ = rx.changed().await;
-                    continue;
-                }
-
-                VolumeLifecycle::Idle => {
-                    let (tx, _) = watch::channel(());
-                    vol.state = VolumeLifecycle::Provisioning(tx);
-
-                    // Replacing the state drops the channel on either
-                    // outcome, which wakes every waiter.
-                    match self.provision(&vol).await {
-                        Ok(resources) => vol.state = VolumeLifecycle::Ready(resources),
-                        Err(e) => {
-                            vol.state = VolumeLifecycle::Idle;
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-
-            return Ok(Attached {
-                added: vol.record.consumers.insert(id.clone()),
-                mountpoint: vol.mountpoint.to_path_buf(),
-            });
+        // The lock is held until the volume is served, so another request
+        // for it waits here. The state changes only once provisioning is
+        // done: a request that Docker drops half way leaves the volume idle.
+        let mut vol = vol_arc.write().await;
+        if matches!(vol.state, VolumeLifecycle::Idle) {
+            vol.state = VolumeLifecycle::Ready(self.provision(&vol).await?);
         }
+
+        Ok(Attached {
+            added: vol.record.consumers.insert(id.clone()),
+            mountpoint: vol.mountpoint.to_path_buf(),
+        })
     }
 
     /// Forgets the consumer `id` and releases the volume when it was the
@@ -407,9 +384,6 @@ impl VolumeDriver for VolumeRegistry {
 
         {
             let mut vol = vol_arc.write().await;
-            if matches!(vol.state, VolumeLifecycle::Provisioning(_)) {
-                return Err(PluginError::InUse);
-            }
 
             // Docker removes a volume only once no container uses it, so a
             // consumer still on record never sent its unmount.

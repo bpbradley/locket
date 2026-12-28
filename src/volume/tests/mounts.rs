@@ -189,6 +189,40 @@ async fn failed_provisioning_releases_only_the_mount_it_acquired() {
 }
 
 #[tokio::test]
+async fn a_mount_request_dropped_half_way_leaves_the_volume_usable() {
+    let host = Host::new();
+    let registry = host.start().await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    // Docker gives up on a request by dropping it.
+    host.providers.stalled.store(true, Ordering::SeqCst);
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        registry.mount(&app, &mount_id()),
+    )
+    .await;
+    assert!(dropped.is_err());
+    host.providers.stalled.store(false, Ordering::SeqCst);
+
+    let mountpoint = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        registry.mount(&app, &mount_id()),
+    )
+    .await
+    .expect("the volume is not stuck")
+    .unwrap();
+    assert_eq!(Fixture::tree(&mountpoint), tree([("key", "value")]));
+    registry.remove(&app).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_failed_save_undoes_only_what_the_request_added() {
     let host = Host::new();
     let registry = host.start().await;
