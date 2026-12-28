@@ -146,6 +146,12 @@ impl AbsolutePath {
     pub fn join(&self, path: impl AsRef<Path>) -> Self {
         Self::new(self.0.join(path))
     }
+    /// The part beneath `root` when the path, as written, lies inside it.
+    /// Nothing on disk is consulted.
+    pub fn relative_to(&self, root: &AbsolutePath) -> Option<RelPath> {
+        let relative = self.0.strip_prefix(&root.0).ok()?;
+        RelPath::try_from(relative).ok()
+    }
 }
 
 /// A path that is guaranteed to be canonical, absolute, and existing on disk.
@@ -294,7 +300,7 @@ pub enum LookupError {
 }
 
 /// Where an absolute path leads on disk: the existing part canonical, the
-/// rest as written. Two spellings share a physical path exactly when they
+/// rest as written. Two paths share a physical path exactly when they
 /// name the same file, so this is the identity for collision checks.
 ///
 /// It describes the disk at lookup time. Later operations must still be

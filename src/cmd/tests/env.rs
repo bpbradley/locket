@@ -40,10 +40,14 @@ fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
 
     for (args, env, expected) in cases {
         let exec = exec(&[args, &["--", "true"]].concat(), env).unwrap();
-        assert_eq!(spelled(&exec.env), expected, "exec {args:?} {env:?}");
+        assert_eq!(as_written(&exec.env), expected, "exec {args:?} {env:?}");
 
         let compose = compose_up(args, env).unwrap();
-        assert_eq!(spelled(&compose), expected, "compose up {args:?} {env:?}");
+        assert_eq!(
+            as_written(&compose),
+            expected,
+            "compose up {args:?} {env:?}"
+        );
     }
 
     let long_names = exec(
@@ -51,9 +55,9 @@ fn environment_inputs_apply_in_one_order_for_exec_and_compose() {
         &[],
     )
     .unwrap();
-    assert_eq!(spelled(&long_names.env), ["@a", "K=v"]);
+    assert_eq!(as_written(&long_names.env), ["@a", "K=v"]);
     assert_eq!(
-        spelled(&compose_up(&["--env_file", "a"], &[]).unwrap()),
+        as_written(&compose_up(&["--env_file", "a"], &[]).unwrap()),
         ["@a"]
     );
 
@@ -87,7 +91,7 @@ fn exec_configuration_keys_and_flags_feed_the_same_lists() {
             &[],
         )
         .unwrap_or_else(|e| panic!("form must parse: {e}\n{form}"));
-        assert_eq!(spelled(&config.env), ["@a", "K=v", "@b"], "{form}");
+        assert_eq!(as_written(&config.env), ["@a", "K=v", "@b"], "{form}");
     }
 }
 

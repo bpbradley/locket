@@ -19,7 +19,7 @@ use std::sync::Arc;
 pub(super) struct RouteId(usize);
 
 /// The file a claim publishes. Two destinations are the same file exactly
-/// when their places are equal, however their paths are spelled.
+/// when their places are equal, however their paths are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Destination {
     confined: ConfinedFile,
@@ -481,7 +481,7 @@ mod tests {
             "inline=text".to_string(),
             format!("@{file}"),
             "inline=text".to_string(),
-            // The same file at the same place, spelled two more ways.
+            // The same file at the same place, written two more ways.
             format!("key.pem=@{file}"),
             format!("/out/key.pem=@{link}"),
             format!("elsewhere=@{file}"),

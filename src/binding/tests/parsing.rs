@@ -27,7 +27,7 @@ fn file_destinations_resolve_against_the_output_root() {
 }
 
 #[test]
-fn disk_sources_keep_their_spelling_without_touching_the_disk() {
+fn disk_sources_are_kept_as_written_without_touching_the_disk() {
     let named = file("auth_key=@missing/dir/../key.pem");
     assert_eq!(bound(&named).1, &disk("missing/dir/../key.pem"));
 

@@ -80,7 +80,7 @@ fn compose_up(args: &[&str], env: &[(&str, &str)]) -> Result<Vec<EnvSecret>, Loc
 }
 
 #[cfg(any(feature = "exec", feature = "compose"))]
-fn spelled(inputs: &[EnvSecret]) -> Vec<String> {
+fn as_written(inputs: &[EnvSecret]) -> Vec<String> {
     inputs
         .iter()
         .map(|input| match serde_json::to_value(input).unwrap() {

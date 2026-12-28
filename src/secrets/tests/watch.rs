@@ -238,3 +238,29 @@ async fn a_later_failed_removal_gets_attempts_of_its_own() {
     manager.retry().await.unwrap();
     assert!(!fx.out().join("web/other").exists());
 }
+
+#[tokio::test]
+async fn a_directory_emptied_under_an_absolute_destination_makes_way_for_a_file() {
+    let fx = Fixture::new();
+    fx.template("tree/kept", "kept");
+    let pinned = fx.template("pinned", "pinned");
+    let mut manager = SecretFileManager::new(
+        fx.config(&[
+            "@{root}/templates/tree/",
+            "{root}/out/common/nested=@{root}/templates/pinned",
+        ]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    std::fs::remove_file(&pinned).unwrap();
+    manager.handle(&touched([&pinned])).await.unwrap();
+    let common = fx.template("tree/common", "a file now");
+    manager.handle(&touched([&common])).await.unwrap();
+
+    assert_eq!(
+        fx.outputs(),
+        tree([("kept", "kept"), ("common", "a file now")])
+    );
+}

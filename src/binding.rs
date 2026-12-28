@@ -250,22 +250,35 @@ impl FileDest {
         }
     }
 
-    /// A relative destination is confined to the output root, an absolute
-    /// one to the directory that holds its file.
+    /// A destination inside the output root is confined to that root,
+    /// whether it is written relative or absolute. Any other file is
+    /// confined to the directory that holds it.
+    ///
+    /// The path as written takes precedence, not the disk, so a link planted in the
+    /// output root cannot move a destination out of the root's confinement.
     pub(crate) fn as_file(&self, out: &AbsolutePath) -> Result<ConfinedFile, BindingError> {
-        match &self.path {
-            DestPath::OutRelative(rel) => Ok(ConfinedFile::beneath(out.clone(), rel.clone())),
-            DestPath::Absolute(abs) => ConfinedFile::beside(abs.clone())
+        match self.within(out) {
+            Ok(relative) => Ok(ConfinedFile::beneath(out.clone(), relative)),
+            Err(outside) => ConfinedFile::beside(outside.clone())
                 .map_err(|e| BindingError::invalid_dest(&self.to_string(), e)),
         }
     }
 
-    /// A relative destination is confined to the output root. An absolute
-    /// directory is a root of its own.
+    /// As [`Self::as_file`], except that a directory outside the output
+    /// root is a root of its own.
     pub(crate) fn as_dir(&self, out: &AbsolutePath) -> ConfinedDir {
+        match self.within(out) {
+            Ok(relative) => ConfinedDir::beneath(out.clone(), relative),
+            Err(outside) => ConfinedDir::new(outside.clone()),
+        }
+    }
+
+    /// The destination relative to the output root, or the absolute path
+    /// that is not beneath it.
+    fn within(&self, out: &AbsolutePath) -> Result<RelPath, &AbsolutePath> {
         match &self.path {
-            DestPath::OutRelative(rel) => ConfinedDir::beneath(out.clone(), rel.clone()),
-            DestPath::Absolute(abs) => ConfinedDir::new(abs.clone()),
+            DestPath::OutRelative(relative) => Ok(relative.clone()),
+            DestPath::Absolute(absolute) => absolute.relative_to(out).ok_or(absolute),
         }
     }
 }

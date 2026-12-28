@@ -38,6 +38,9 @@ async fn a_link_inside_the_output_root_never_redirects_a_write() {
         "app/=@{root}/templates/app/",
         "app/=@{root}/templates/app/config",
         "app/deeper/config=inline text",
+        // An absolute path to a place inside the root is no way around.
+        "{root}/out/app/config=inline text",
+        "{root}/out/app/=@{root}/templates/app/",
     ];
 
     for binding in bindings {
