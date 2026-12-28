@@ -411,7 +411,13 @@ impl VolumeDriver for VolumeRegistry {
 
         self.volumes.write().await.remove(name);
 
-        self.persist().await
+        // Docker keeps a volume whose removal failed and asks again, so the
+        // volume has to be here to answer.
+        if let Err(e) = self.persist().await {
+            self.volumes.write().await.insert(name.clone(), vol_arc);
+            return Err(e);
+        }
+        Ok(())
     }
 
     async fn mount(&self, name: &VolumeName, id: &MountId) -> Result<PathBuf, PluginError> {

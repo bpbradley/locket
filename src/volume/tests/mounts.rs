@@ -280,4 +280,8 @@ async fn a_failed_save_undoes_only_what_the_request_added() {
     // A volume that cannot be saved is not created.
     assert!(registry.create(name("unsaved"), options()).await.is_err());
     assert_eq!(listed(&registry).await, ["fresh", "used"]);
+
+    // A volume whose removal cannot be saved is still there to be removed.
+    assert!(registry.remove(&fresh).await.is_err());
+    assert_eq!(listed(&registry).await, ["fresh", "used"]);
 }
