@@ -235,15 +235,19 @@ impl VolumeRegistry {
     }
 
     /// A mount acquired by this attempt is released again if a later step
-    /// fails. A mount that was already present is left alone, since containers
-    /// may be using it.
+    /// fails. A mount that was already present is kept while a consumer is
+    /// on record, since containers may be using it. With no consumer it is
+    /// a leftover, of a request dropped half way or of a volume whose
+    /// record was lost, and is replaced: what it holds is never served.
     async fn provision(&self, vol: &Volume) -> Result<ActiveResources, PluginError> {
         let spec = self.settings(&vol.record.options)?;
         let plan = Self::plan(&spec, &vol.mountpoint).await?;
 
         info!(volume=%vol.record.name, "Provisioning volume resources");
 
-        let newly_mounted = !self.mounter.is_mounted(&vol.mountpoint).await;
+        let in_use =
+            self.mounter.is_mounted(&vol.mountpoint).await && !self.discard_leftover(vol).await?;
+        let newly_mounted = !in_use;
         if newly_mounted {
             self.mounter.mount(&vol.mountpoint, &spec.mount).await?;
         }
@@ -262,6 +266,17 @@ impl VolumeRegistry {
             },
             served => served,
         }
+    }
+
+    /// Unmounts what is at the mount point of `vol` when no consumer is on
+    /// record, and says whether it did.
+    async fn discard_leftover(&self, vol: &Volume) -> Result<bool, PluginError> {
+        if !vol.record.consumers.is_empty() {
+            return Ok(false);
+        }
+        warn!(volume=%vol.record.name, "Replacing a mount that no consumer on record uses");
+        self.mounter.unmount(&vol.mountpoint).await?;
+        Ok(true)
     }
 
     async fn serve(

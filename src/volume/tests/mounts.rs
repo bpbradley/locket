@@ -174,18 +174,49 @@ async fn failed_provisioning_releases_only_the_mount_it_acquired() {
     );
     off(&host.mounter.fail_unmount);
 
-    // A mount that predates the attempt may be in use and must survive.
-    host.mounter.leave_mounted(&mountpoint);
-    on(&host.providers.unavailable);
-    failure().await;
-    assert!(host.mounter.holds(&mountpoint));
-    off(&host.providers.unavailable);
-    failure().await;
-    assert!(host.mounter.holds(&mountpoint));
-
     host.fx.template("late", "arrived");
     let served = registry.mount(&app, &mount_id()).await.unwrap();
     assert_eq!(Fixture::tree(&served), tree([("late", "arrived")]));
+
+    // A mount with a consumer on record may be in use and must survive.
+    // After a restart that could not serve it again, the volume is idle.
+    drop(registry);
+    let mounts = host.mounter.mounts();
+    on(&host.providers.unavailable);
+    let registry = host.start().await;
+    registry
+        .mount(&app, &mount_id())
+        .await
+        .expect_err("provisioning must fail");
+    assert!(host.mounter.holds(&mountpoint));
+    off(&host.providers.unavailable);
+
+    let served = registry.mount(&app, &mount_id()).await.unwrap();
+    assert_eq!(Fixture::tree(&served), tree([("late", "arrived")]));
+    assert_eq!(host.mounter.mounts(), mounts);
+}
+
+#[tokio::test]
+async fn a_mount_that_no_consumer_on_record_uses_is_never_served() {
+    let host = Host::new();
+    // Left by a volume of the same name whose record was lost.
+    let mountpoint = host.mountpoint("app");
+    host.mounter.leave_mounted(&mountpoint);
+    std::fs::write(mountpoint.join("stale"), "of another volume").unwrap();
+    let registry = host.start().await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    let served = registry.mount(&app, &mount_id()).await.unwrap();
+
+    assert_eq!(Fixture::tree(&served), tree([("key", "value")]));
+    assert_eq!(host.mounter.mounts(), 1);
 }
 
 #[tokio::test]
