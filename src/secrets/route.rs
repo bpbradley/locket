@@ -366,17 +366,10 @@ impl RouteTable {
             .collect()
     }
 
-    /// The directory that outlives an output of `route`. A tree route keeps
-    /// the directory it fills. A single file keeps only its root, or the
-    /// nearest directory above it that a tree route fills.
-    pub(super) fn keep(&self, route: RouteId) -> AbsolutePath {
-        // Ids are only ever handed out by this collection, for its own
-        // routes.
-        let dest = match &self.0[&route] {
-            Route::Tree { dest, .. } => return dest.confined.path(),
-            Route::Inline { dest, .. } | Route::File { dest, .. } => dest,
-        };
-
+    /// The directory that outlives the file at `dest`: the nearest
+    /// directory above it that a tree route fills, or failing that its
+    /// root.
+    pub(super) fn keep(&self, dest: &Destination) -> AbsolutePath {
         let root = dest.confined.root();
         dest.place
             .as_path()

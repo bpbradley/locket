@@ -264,3 +264,25 @@ async fn a_directory_emptied_under_an_absolute_destination_makes_way_for_a_file(
         tree([("kept", "kept"), ("common", "a file now")])
     );
 }
+
+#[tokio::test]
+async fn a_directory_a_tree_route_fills_stays_when_another_route_empties_it() {
+    let fx = Fixture::new();
+    let passing = fx.template("outer/inner/passing", "passing");
+    std::fs::create_dir(fx.root().join("templates/inner")).unwrap();
+    let mut manager = SecretFileManager::new(
+        fx.config(&[
+            "@{root}/templates/outer/",
+            "inner/=@{root}/templates/inner/",
+        ]),
+        provider(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    std::fs::remove_file(&passing).unwrap();
+    manager.handle(&touched([&passing])).await.unwrap();
+
+    assert!(fx.outputs().is_empty());
+    assert!(fx.out().join("inner").is_dir());
+}

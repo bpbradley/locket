@@ -400,7 +400,7 @@ impl Registry {
             .filter_map(|output| output.leftover.as_ref())
             .map(|leftover| Removal {
                 placement: leftover.clone(),
-                keep: self.routes.keep(leftover.claim.route),
+                keep: self.routes.keep(&leftover.dest),
             })
             .collect()
     }
