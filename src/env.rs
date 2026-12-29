@@ -19,8 +19,8 @@ use crate::secrets::SecretError;
 use crate::source::{self, ResolvedFile};
 use crate::template::Template;
 use secrecy::{ExposeSecret, SecretString};
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +83,32 @@ impl Absence {
     }
 }
 
+/// The files read for one resolution. Each is read once, so every variable
+/// taken from a file sees the same content.
+struct Reading<'a> {
+    limit: MemSize,
+    absence: Absence,
+    files: HashMap<&'a CanonicalPath, Option<SecretString>>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(limit: MemSize, absence: Absence) -> Self {
+        Self {
+            limit,
+            absence,
+            files: HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, path: &'a CanonicalPath) -> Result<Option<&SecretString>, SecretError> {
+        let content = match self.files.entry(path) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(unread) => unread.insert(self.absence.read(path, self.limit)?),
+        };
+        Ok(content.as_ref())
+    }
+}
+
 /// Building a plan looks up every configured file. It needs no provider.
 pub struct EnvPlan {
     dotenv: Vec<CanonicalPath>,
@@ -133,10 +159,11 @@ impl EnvPlan {
         limit: MemSize,
         absence: Absence,
     ) -> Result<HashMap<EnvKey, SecretString>, EnvError> {
+        let mut reading = Reading::new(limit, absence);
         let mut values = HashMap::new();
 
         for path in &self.dotenv {
-            let Some(content) = absence.read(path, limit)? else {
+            let Some(content) = reading.of(path)? else {
                 continue;
             };
             let items = dotenvy::from_read_iter(content.expose_secret().as_bytes());
@@ -154,7 +181,7 @@ impl EnvPlan {
         for (key, source) in &self.named {
             let value = match source {
                 NamedSource::Inline(template) => Some(SecretString::from(template.clone())),
-                NamedSource::File(path) => absence.read(path, limit)?,
+                NamedSource::File(path) => reading.of(path)?.cloned(),
             };
             if let Some(value) = value {
                 values.insert(key.clone(), value);
@@ -356,6 +383,23 @@ mod tests {
         fx.write("b.env", "FOO=first\nONLY_B=1\nFOO=b\n");
         fx.write("value", "from a file");
         assert_eq!(exposed(env.reload().await.unwrap()), complete);
+    }
+
+    #[tokio::test]
+    async fn variables_taken_from_one_file_share_one_reading_of_it() {
+        // The kernel answers every read of this file with a new value.
+        let changing = "/proc/sys/kernel/random/uuid";
+        let env = manager(
+            &Fixture::new(),
+            &[
+                &format!("FIRST=@{changing}"),
+                &format!("SECOND=@{changing}"),
+            ],
+        );
+
+        let resolved = exposed(env.resolve().await.unwrap());
+
+        assert_eq!(resolved["FIRST"], resolved["SECOND"]);
     }
 
     #[tokio::test]
