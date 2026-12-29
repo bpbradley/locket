@@ -3,7 +3,7 @@
 //!
 //! Routes are built once, with the plan, and do not change after that.
 
-use crate::binding::{Binding, DestKind, FileSecret, Source};
+use crate::binding::{Binding, DestKind, DestPath, FileDest, FileSecret, Source};
 use crate::path::{
     AbsolutePath, CanonicalPath, ConfinedDir, ConfinedFile, LookupError, PhysicalPath, RelPath,
 };
@@ -12,6 +12,7 @@ use crate::source::{ResolvedFile, ResolvedSource};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 /// The position of a binding in the configuration.
@@ -73,6 +74,49 @@ impl Directory {
 
     pub(super) fn place(&self) -> &PhysicalPath {
         &self.place
+    }
+}
+
+/// The output root, which confines every destination that leads into it.
+struct OutputRoot<'a>(&'a AbsolutePath);
+
+impl OutputRoot<'_> {
+    fn file(&self, dest: &FileDest) -> Result<ConfinedFile, SecretError> {
+        Ok(match self.entered(dest)? {
+            Some(relative) => ConfinedFile::beneath(self.0.clone(), relative),
+            None => dest.as_file(self.0)?,
+        })
+    }
+
+    fn dir(&self, dest: &FileDest) -> Result<ConfinedDir, LookupError> {
+        Ok(match self.entered(dest)? {
+            Some(relative) => ConfinedDir::beneath(self.0.clone(), relative),
+            None => dest.as_dir(self.0),
+        })
+    }
+
+    /// The part of `dest` beneath the root, when `dest` is written through
+    /// another path that leads to the root on disk. Left as written, such
+    /// a destination would trust every link between the root and itself.
+    ///
+    /// The outermost ancestor that is the root decides, and nothing beneath
+    /// it is looked up, since nothing beneath the root is trusted.
+    fn entered(&self, dest: &FileDest) -> Result<Option<RelPath>, LookupError> {
+        let DestPath::Absolute(path) = dest.path() else {
+            return Ok(None);
+        };
+        if path.relative_to(self.0).is_some() {
+            return Ok(None);
+        }
+        let root = self.0.physical()?;
+        let ancestors: Vec<&Path> = path.ancestors().skip(1).collect();
+        for ancestor in ancestors.into_iter().rev() {
+            let ancestor = AbsolutePath::new(ancestor);
+            if ancestor.physical()? == root {
+                return Ok(path.relative_to(&ancestor));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -216,6 +260,7 @@ impl RouteTable {
     /// A binding that repeats an earlier one adds nothing, which can only be
     /// told once both destinations are settled.
     pub(super) fn lower(secrets: &[FileSecret], out: &AbsolutePath) -> Result<Self, SecretError> {
+        let out = OutputRoot(out);
         let mut routes: BTreeMap<RouteId, Route> = BTreeMap::new();
 
         for (position, secret) in secrets.iter().enumerate() {
@@ -224,25 +269,25 @@ impl RouteTable {
                 Binding::Bound {
                     dst,
                     src: Source::Inline(template),
-                } => Route::inline(id, template, dst.as_file(out)?)?,
+                } => Route::inline(id, template, out.file(dst)?)?,
                 Binding::Bound {
                     dst,
                     src: Source::Disk(path),
                 } => match ResolvedSource::find(path)? {
                     ResolvedSource::Directory(dir) => Route::Tree {
                         source: dir.into_path(),
-                        dest: Directory::new(dst.as_dir(out))?,
+                        dest: Directory::new(out.dir(dst)?)?,
                     },
                     ResolvedSource::File(file) => {
                         let dest = match dst.kind() {
-                            DestKind::File => dst.as_file(out)?,
-                            DestKind::Dir => named_in(&dst.as_dir(out), &file)?,
+                            DestKind::File => out.file(dst)?,
+                            DestKind::Dir => named_in(&out.dir(dst)?, &file)?,
                         };
                         Route::file(file, dest)?
                     }
                 },
                 Binding::Anonymous(path) => {
-                    let root = ConfinedDir::new(out.clone());
+                    let root = ConfinedDir::new(out.0.clone());
                     match ResolvedSource::find(path)? {
                         ResolvedSource::Directory(dir) => Route::Tree {
                             source: dir.into_path(),
@@ -404,7 +449,6 @@ fn named_in(dir: &ConfinedDir, file: &ResolvedFile) -> Result<ConfinedFile, Secr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn lowering_settles_every_destination() {

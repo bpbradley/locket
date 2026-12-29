@@ -75,6 +75,32 @@ async fn a_link_inside_the_output_root_never_redirects_a_write() {
 }
 
 #[tokio::test]
+async fn another_path_to_the_output_root_is_no_way_around_a_link_inside_it() {
+    let bindings = [
+        "{root}/alias/app/config=inline text",
+        "{root}/alias/app/=@{root}/templates/app/",
+        "{root}/alias/app/=@{root}/templates/app/config",
+    ];
+
+    for binding in bindings {
+        let fx = redirected("app");
+        std::os::unix::fs::symlink(fx.out(), fx.root().join("alias")).unwrap();
+
+        let result = inject(&fx, &[binding], &provider()).await;
+
+        assert!(
+            matches!(result, Err(SecretError::Write(_))),
+            "{binding}: {result:?}"
+        );
+        assert_eq!(
+            Fixture::tree(&fx.root().join("outside")),
+            tree([("config", "original")]),
+            "{binding}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_link_at_the_destination_is_replaced_and_a_linked_root_is_followed() {
     let fx = redirected("config");
     inject(&fx, &["config=inline text"], &provider())
