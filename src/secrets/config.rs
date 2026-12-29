@@ -1,7 +1,7 @@
 use crate::binding::FileSecret;
 use crate::config::list::{self, RecordParser, Records};
 use crate::path::AbsolutePath;
-use crate::secrets::MemSize;
+use crate::secrets::NonZeroMemSize;
 use crate::write::{FileWriter, FileWriterArgs};
 use clap::{Args, ValueEnum};
 use locket_derive::LayeredConfig;
@@ -12,7 +12,7 @@ pub struct SecretManagerConfig {
     pub secrets: Vec<FileSecret>,
     pub out: AbsolutePath,
     pub inject_failure_policy: InjectFailurePolicy,
-    pub max_file_size: MemSize,
+    pub max_file_size: NonZeroMemSize,
     pub writer: FileWriter,
 }
 
@@ -27,7 +27,7 @@ impl Default for SecretManagerConfig {
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             out: AbsolutePath::new("./secrets"), // Fallback
             inject_failure_policy: InjectFailurePolicy::default(),
-            max_file_size: MemSize::default(),
+            max_file_size: NonZeroMemSize::default(),
             writer: FileWriter::default(),
         }
     }
@@ -162,8 +162,8 @@ pub struct SecretManagerArgs {
     ///
     /// Supports human-friendly suffixes like K, M, G (e.g. 10M = 10 Megabytes).
     #[arg(long, env = "MAX_FILE_SIZE")]
-    #[locket(default = MemSize::default())]
-    pub max_file_size: Option<MemSize>,
+    #[locket(default = NonZeroMemSize::default())]
+    pub max_file_size: Option<NonZeroMemSize>,
 
     /// File writing permissions
     #[command(flatten)]

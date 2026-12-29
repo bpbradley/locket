@@ -7,7 +7,7 @@ mod resolution;
 mod routing;
 mod watch;
 
-use super::{InjectFailurePolicy, InjectionPlan, MemSize, SecretError, SecretFileManager};
+use super::{InjectFailurePolicy, InjectionPlan, SecretError, SecretFileManager};
 use crate::events::{Changes, EventHandler, FsEvent};
 use crate::path::AbsolutePath;
 use crate::provider::ProviderError;

@@ -127,7 +127,7 @@ async fn an_unreadable_source_is_never_published() {
             let source = fx.template(name, content);
             let mut config = fx.config(&[&format!("@{{root}}/templates/{name}")]);
             config.inject_failure_policy = policy;
-            config.max_file_size = MemSize::new(32);
+            config.max_file_size = "32".parse().unwrap();
             let mut manager = SecretFileManager::new(config, provider.clone()).unwrap();
             if vanishes {
                 std::fs::remove_file(&source).unwrap();

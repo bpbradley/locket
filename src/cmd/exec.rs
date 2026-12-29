@@ -38,7 +38,7 @@ async fn plan(
 }
 
 pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
-    let max_file_size = config.manager.max_file_size;
+    let max_file_size = config.manager.max_file_size.get();
     let (plan, env) = plan(config.manager, config.env).await?;
 
     let provider = config.provider.build().await?;

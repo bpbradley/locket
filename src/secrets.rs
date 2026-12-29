@@ -172,6 +172,61 @@ impl std::str::FromStr for MemSize {
     }
 }
 
+/// A [`MemSize`] above zero, for a limit that zero would turn into
+/// something else: a file size limit that refuses every file, or a
+/// filesystem size that the kernel takes to mean no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct NonZeroMemSize(MemSize);
+
+impl NonZeroMemSize {
+    pub fn get(self) -> MemSize {
+        self.0
+    }
+}
+
+impl TryFrom<MemSize> for NonZeroMemSize {
+    type Error = String;
+
+    fn try_from(size: MemSize) -> Result<Self, Self::Error> {
+        match size.bytes {
+            0 => Err("a size of zero is not allowed".to_string()),
+            _ => Ok(Self(size)),
+        }
+    }
+}
+
+impl std::str::FromStr for NonZeroMemSize {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse::<MemSize>()?.try_into()
+    }
+}
+
+impl TryFrom<String> for NonZeroMemSize {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl std::fmt::Display for NonZeroMemSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for NonZeroMemSize {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
 impl std::fmt::Display for MemSize {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.bytes >= 1024 * 1024 * 1024 && self.bytes.is_multiple_of(1024 * 1024 * 1024) {

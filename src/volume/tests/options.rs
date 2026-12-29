@@ -189,7 +189,26 @@ async fn volume_settings_reach_the_mount_and_the_injection() {
         ),
         "{result:?}"
     );
-    assert_eq!(host.mounter.capacity(), Some(MemSize::from_mb(2)));
+    assert_eq!(host.mounter.capacity(), Some("2M".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn a_size_of_zero_is_refused() {
+    let host = Host::new();
+    let registry = host.start().await;
+
+    // The kernel takes a filesystem size of zero to mean no limit, and a
+    // file size limit of zero refuses every file.
+    for option in ["size", "max-file-size"] {
+        let result = registry
+            .create(name("app"), host.options(&[(option, "0")]))
+            .await;
+
+        assert!(
+            matches!(result, Err(PluginError::Validation(_))),
+            "{option}: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]

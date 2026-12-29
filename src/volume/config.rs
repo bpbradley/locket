@@ -4,7 +4,7 @@ use crate::config::list::{self, RecordParser, Records};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::ProviderArgs;
-use crate::secrets::{InjectFailurePolicy, MemSize, SecretManagerConfig};
+use crate::secrets::{InjectFailurePolicy, NonZeroMemSize, SecretManagerConfig};
 use crate::volume::types::DockerOptions;
 use crate::write::{FileWriter, FileWriterArgs, FsMode};
 use clap::Args;
@@ -17,7 +17,7 @@ pub struct VolumeSpec {
     pub secrets: Vec<VolumeSecret>,
     pub watch: bool,
     pub inject_failure_policy: InjectFailurePolicy,
-    pub max_file_size: MemSize,
+    pub max_file_size: NonZeroMemSize,
     pub writer: FileWriter,
     pub mount: MountConfig,
     pub provider: ProviderArgs,
@@ -25,7 +25,8 @@ pub struct VolumeSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountConfig {
-    pub size: MemSize,
+    /// Never zero, which the kernel takes to mean no limit.
+    pub size: NonZeroMemSize,
     pub mode: FsMode,
     pub flags: MountFlags,
 }
@@ -33,7 +34,7 @@ pub struct MountConfig {
 impl Default for MountConfig {
     fn default() -> Self {
         MountConfig {
-            size: MemSize::from_mb(10),
+            size: NonZeroMemSize::default(),
             mode: FsMode::new(0o700),
             flags: MountFlags::default(),
         }
@@ -47,7 +48,7 @@ pub struct MountOptions {
     /// Default size of the in-memory filesystem
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MOUNT_SIZE")]
     #[locket(default = MountConfig::default().size)]
-    pub size: Option<MemSize>,
+    pub size: Option<NonZeroMemSize>,
     /// Default file mode for the mounted filesystem
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MOUNT_MODE")]
     #[locket(default = MountConfig::default().mode)]
@@ -125,8 +126,8 @@ pub struct VolumeArgs {
 
     /// Default maximum size of individual secret files
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MAX_FILE_SIZE")]
-    #[locket(default = MemSize::from_mb(10))]
-    pub max_file_size: Option<MemSize>,
+    #[locket(default = NonZeroMemSize::default())]
+    pub max_file_size: Option<NonZeroMemSize>,
 
     #[serde(flatten)]
     #[clap(flatten)]

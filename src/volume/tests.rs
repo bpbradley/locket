@@ -15,7 +15,7 @@ use super::types::{DockerOptions, MountId, VolumeName};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
 use crate::provider::{ProviderArgs, ProviderError, SecretsProvider};
-use crate::secrets::{MemSize, SecretError};
+use crate::secrets::{NonZeroMemSize, SecretError};
 use crate::testing::{Fixture, MockProvider, tree};
 use crate::write::FsOwner;
 use async_trait::async_trait;
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 struct FakeMounter {
     mounted: Mutex<HashSet<PathBuf>>,
     mounts: AtomicUsize,
-    capacity: Mutex<Option<MemSize>>,
+    capacity: Mutex<Option<NonZeroMemSize>>,
     fail_chown: AtomicBool,
     fail_unmount: AtomicBool,
 }
@@ -40,7 +40,7 @@ impl FakeMounter {
         self.mounts.load(Ordering::SeqCst)
     }
 
-    fn capacity(&self) -> Option<MemSize> {
+    fn capacity(&self) -> Option<NonZeroMemSize> {
         *self.capacity.lock().unwrap()
     }
 

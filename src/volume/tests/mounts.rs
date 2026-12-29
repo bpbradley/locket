@@ -15,7 +15,7 @@ fn a_volume_name_is_one_directory_name() {
 #[test]
 fn a_size_is_handed_to_the_kernel_in_bytes() {
     let config = MountConfig {
-        size: MemSize::from_kb(512),
+        size: "512k".parse().unwrap(),
         ..MountConfig::default()
     };
     assert!(

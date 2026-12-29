@@ -170,7 +170,7 @@ impl SecretFileManager {
             Resolver::new(provider),
             plan.config.writer.clone(),
             plan.config.inject_failure_policy,
-            plan.config.max_file_size,
+            plan.config.max_file_size.get(),
         );
         Self {
             config: plan.config,

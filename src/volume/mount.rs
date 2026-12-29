@@ -42,7 +42,7 @@ where
 /// The size is given in plain bytes: the kernel takes `k`, `m` and `g`
 /// after the number and refuses anything else
 pub(super) fn tmpfs_options(config: &MountConfig) -> String {
-    format!("size={},mode={}", config.size.bytes, config.mode)
+    format!("size={},mode={}", config.size.get().bytes, config.mode)
 }
 
 #[async_trait]
