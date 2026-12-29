@@ -234,11 +234,10 @@ impl EnvManager {
             .collect()
     }
 
-    /// Checks if a specific path is tracked by this manager.
+    /// Whether a change at `path` can change what a planned file reads:
+    /// the file itself, or a directory above it that was moved or removed.
     pub fn tracks(&self, path: &AbsolutePath) -> bool {
-        self.plan
-            .files()
-            .any(|file| file.as_path() == path.as_path())
+        self.plan.files().any(|file| file.starts_with(path))
     }
 
     /// Every planned file must be readable.
@@ -383,6 +382,20 @@ mod tests {
         fx.write("b.env", "FOO=first\nONLY_B=1\nFOO=b\n");
         fx.write("value", "from a file");
         assert_eq!(exposed(env.reload().await.unwrap()), complete);
+    }
+
+    #[test]
+    fn a_change_at_a_directory_above_a_file_counts_for_the_file() {
+        let fx = Fixture::new();
+        fx.write("conf/app.env", "FOO=a\n");
+        let env = manager(&fx, &["@{root}/conf/app.env"]);
+        let root = fx.root().canonicalize().unwrap();
+        let tracked = |path: &str| env.tracks(&AbsolutePath::new(root.join(path)));
+
+        assert!(tracked("conf/app.env"));
+        assert!(tracked("conf"));
+        assert!(!tracked("conf/app.env.bak"));
+        assert!(!tracked("con"));
     }
 
     #[tokio::test]
