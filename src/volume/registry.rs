@@ -7,7 +7,7 @@ use super::{
     error::PluginError,
     mount::{Mounter, TmpfsMounter},
     providers::{PATIENCE, ProviderSource, SharedProviders, TimeLimited},
-    state::{StateFile, VolumeRecord},
+    state::{Consumers, StateFile, VolumeRecord},
     types::{DockerOptions, MountId, VolumeName},
 };
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,13 +68,6 @@ impl Volume {
             created_at: self.record.created_at.to_rfc3339(),
         }
     }
-}
-
-/// What a mount request got.
-struct Attached {
-    mountpoint: PathBuf,
-    /// Whether the request added its consumer or repeated one on record.
-    added: bool,
 }
 
 pub struct VolumeRegistry {
@@ -311,9 +304,9 @@ impl VolumeRegistry {
         Ok(ActiveResources { watcher })
     }
 
-    /// Records `id` as a consumer, provisioning the volume if nothing
+    /// Records a mount held by `id`, provisioning the volume if nothing
     /// serves it yet.
-    async fn attach(&self, name: &VolumeName, id: &MountId) -> Result<Attached, PluginError> {
+    async fn attach(&self, name: &VolumeName, id: &MountId) -> Result<PathBuf, PluginError> {
         let vol_arc = self.find(name).await?;
 
         // The lock is held until the volume is served, so another request
@@ -324,19 +317,17 @@ impl VolumeRegistry {
             vol.state = VolumeLifecycle::Ready(self.provision(&vol).await?);
         }
 
-        Ok(Attached {
-            added: vol.record.consumers.insert(id.clone()),
-            mountpoint: vol.mountpoint.to_path_buf(),
-        })
+        vol.record.consumers.add(id.clone());
+        Ok(vol.mountpoint.to_path_buf())
     }
 
-    /// Forgets the consumer `id` and releases the volume when it was the
-    /// last one.
+    /// Forgets one mount held by `id` and releases the volume when it was
+    /// the last one.
     async fn detach(&self, name: &VolumeName, id: &MountId) -> Result<(), PluginError> {
         let vol_arc = self.find(name).await?;
         let mut vol = vol_arc.write().await;
 
-        vol.record.consumers.remove(id);
+        vol.record.consumers.release(id);
         if !vol.record.consumers.is_empty() {
             return Ok(());
         }
@@ -377,7 +368,7 @@ impl VolumeDriver for VolumeRegistry {
                 name: name.clone(),
                 created_at: Utc::now(),
                 options: opts,
-                consumers: BTreeSet::new(),
+                consumers: Consumers::default(),
             },
             mountpoint,
             state: VolumeLifecycle::Idle,
@@ -421,20 +412,18 @@ impl VolumeDriver for VolumeRegistry {
     }
 
     async fn mount(&self, name: &VolumeName, id: &MountId) -> Result<PathBuf, PluginError> {
-        let attached = self.attach(name, id).await?;
+        let mountpoint = self.attach(name, id).await?;
 
         // A consumer that is not on record would lose its mount at the next
-        // start, so the mount only succeeds once it is saved. A consumer
-        // that was on record before this request stays, with its mount.
+        // start, so the mount only succeeds once it is saved. Mounts that
+        // were on record before this request stay.
         if let Err(e) = self.persist().await {
-            if attached.added
-                && let Err(cleanup) = self.detach(name, id).await
-            {
+            if let Err(cleanup) = self.detach(name, id).await {
                 error!(volume=%name, "Failed to release unsaved mount: {}", cleanup);
             }
             return Err(e);
         }
-        Ok(attached.mountpoint)
+        Ok(mountpoint)
     }
 
     async fn unmount(&self, name: &VolumeName, id: &MountId) -> Result<(), PluginError> {

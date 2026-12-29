@@ -6,7 +6,6 @@ use crate::path::{AbsolutePath, ConfinedFile};
 use crate::write::{FileWriter, FsMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::sync::{Mutex, MutexGuard};
@@ -21,10 +20,40 @@ pub(super) struct VolumeRecord {
     pub(super) name: VolumeName,
     pub(super) created_at: DateTime<Utc>,
     pub(super) options: DockerOptions,
-    /// The mounts Docker has not released yet. Saved so that a restart
-    /// neither cuts off a container nor keeps a mount that nobody uses.
+    /// Saved so that a restart neither cuts off a container nor keeps a
+    /// mount that nobody uses.
     #[serde(default)]
-    pub(super) consumers: BTreeSet<MountId>,
+    pub(super) consumers: Consumers,
+}
+
+/// The mounts Docker has not released yet.
+///
+/// Docker asks for a mount under an ID that already holds one, when files
+/// are copied out of a running container, and releases each on its own.
+/// So an ID is on record once for every mount it holds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Consumers(Vec<MountId>);
+
+impl Consumers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn add(&mut self, id: MountId) {
+        self.0.push(id);
+    }
+
+    /// Forgets one mount held by `id`.
+    pub(super) fn release(&mut self, id: &MountId) {
+        if let Some(at) = self.0.iter().position(|held| held == id) {
+            self.0.swap_remove(at);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 pub(super) struct StateFile {

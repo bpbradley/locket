@@ -313,6 +313,33 @@ async fn a_fetch_that_gets_no_answer_fails_after_a_time() {
 }
 
 #[tokio::test]
+async fn an_id_holds_the_volume_until_it_has_released_every_mount_it_got() {
+    let host = Host::new();
+    let registry = host.start().await;
+    let (app, id) = (name("app"), mount_id());
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    // Docker mounts a volume a second time under the ID of a running
+    // container to copy files out of it, and releases that mount after.
+    registry.mount(&app, &id).await.unwrap();
+    registry.mount(&app, &id).await.unwrap();
+    drop(registry);
+
+    let registry = host.start().await;
+    registry.unmount(&app, &id).await.unwrap();
+    assert!(host.mounter.holds(&host.mountpoint("app")));
+
+    registry.unmount(&app, &id).await.unwrap();
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+}
+
+#[tokio::test]
 async fn a_failed_save_undoes_only_what_the_request_added() {
     let host = Host::new();
     let registry = host.start().await;
@@ -328,7 +355,7 @@ async fn a_failed_save_undoes_only_what_the_request_added() {
     std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
 
-    // A consumer on record keeps its mount when its request is repeated.
+    // A mount on record stays when a further one cannot be saved.
     assert!(registry.mount(&used, &mount_id()).await.is_err());
     assert!(host.mounter.holds(&host.mountpoint("used")));
 
