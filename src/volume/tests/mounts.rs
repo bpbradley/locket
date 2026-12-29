@@ -232,7 +232,8 @@ async fn a_mount_request_dropped_half_way_leaves_the_volume_usable() {
         .await
         .unwrap();
 
-    // Docker gives up on a request by dropping it.
+    // The plugin never drops a call. Should one end half way all the
+    // same, the volume is not stuck.
     host.providers.stalled.store(true, Ordering::SeqCst);
     let dropped = tokio::time::timeout(
         std::time::Duration::from_millis(20),
@@ -337,6 +338,35 @@ async fn an_id_holds_the_volume_until_it_has_released_every_mount_it_got() {
 
     registry.unmount(&app, &id).await.unwrap();
     assert!(!host.mounter.holds(&host.mountpoint("app")));
+}
+
+#[tokio::test]
+async fn a_mount_goes_on_after_docker_stops_waiting_and_is_then_released() {
+    let host = Host::new();
+    let driver = Uncancellable::new(Arc::new(host.start().await));
+    let (app, id) = (name("app"), mount_id());
+    driver
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    // Docker closes the connection, which drops the call.
+    host.providers.stalled.store(true, Ordering::SeqCst);
+    let waited = tokio::time::timeout(Duration::from_millis(20), driver.mount(&app, &id)).await;
+    assert!(waited.is_err());
+    assert!(host.mounter.holds(&host.mountpoint("app")));
+    host.providers.stalled.store(false, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.mounter.holds(&host.mountpoint("app")) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the mount nobody waits for is released");
 }
 
 #[tokio::test]

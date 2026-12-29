@@ -311,7 +311,7 @@ impl VolumeRegistry {
 
         // The lock is held until the volume is served, so another request
         // for it waits here. The state changes only once provisioning is
-        // done: a request that Docker drops half way leaves the volume idle.
+        // done: a request that ends half way leaves the volume idle.
         let mut vol = vol_arc.write().await;
         if matches!(vol.state, VolumeLifecycle::Idle) {
             vol.state = VolumeLifecycle::Ready(self.provision(&vol).await?);
@@ -405,7 +405,11 @@ impl VolumeDriver for VolumeRegistry {
         // Docker keeps a volume whose removal failed and asks again, so the
         // volume has to be here to answer.
         if let Err(e) = self.persist().await {
-            self.volumes.write().await.insert(name.clone(), vol_arc);
+            self.volumes
+                .write()
+                .await
+                .entry(name.clone())
+                .or_insert(vol_arc);
             return Err(e);
         }
         Ok(())

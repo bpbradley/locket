@@ -6,7 +6,7 @@ mod options;
 
 use super::api::CreateRequest;
 use super::config::{MountConfig, VolumeArgs};
-use super::driver::VolumeDriver;
+use super::driver::{Uncancellable, VolumeDriver};
 use super::error::PluginError;
 use super::mount::{Mounter, tmpfs_options};
 use super::providers::{ProviderSource, TimeLimited};
@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Tracks which directories count as mounted. It outlives a registry, the
 /// way kernel mounts outlive the plugin process.
@@ -92,7 +93,7 @@ struct FakeProviders {
     provider: Arc<MockProvider>,
     requests: AtomicUsize,
     unavailable: AtomicBool,
-    /// While set, a request for a provider never returns.
+    /// While set, a request for a provider waits.
     stalled: AtomicBool,
 }
 
@@ -106,8 +107,8 @@ impl FakeProviders {
 impl ProviderSource for FakeProviders {
     async fn provider(&self, _: &ProviderArgs) -> Result<Arc<dyn SecretsProvider>, LocketError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+        while self.stalled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(ProviderError::Network("provider unavailable".into()).into());

@@ -1,5 +1,5 @@
 use crate::volume::api::*;
-use crate::volume::driver::VolumeDriver;
+use crate::volume::driver::{Uncancellable, VolumeDriver};
 use crate::volume::error::PluginError;
 use crate::volume::types::{MountId, VolumeName};
 
@@ -46,12 +46,14 @@ impl PluginRoute {
 
 #[derive(Clone)]
 pub struct DockerPluginService {
-    driver: Arc<dyn VolumeDriver>,
+    driver: Uncancellable<dyn VolumeDriver>,
 }
 
 impl DockerPluginService {
     pub fn new(driver: Arc<dyn VolumeDriver>) -> Self {
-        Self { driver }
+        Self {
+            driver: Uncancellable::new(driver),
+        }
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, PluginError> {
