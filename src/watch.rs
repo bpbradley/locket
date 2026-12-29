@@ -10,7 +10,7 @@
 use crate::events::{Depth, EventHandler, FsEvent, FsEventRegistry};
 use notify::{
     Config, Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher,
-    event::{EventKind, ModifyKind},
+    event::{AccessKind, AccessMode, EventKind, ModifyKind},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -73,7 +73,7 @@ fn queue(room: usize) -> (Inbox, Reports) {
 }
 
 impl Inbox {
-    /// Reports about metadata and access never take up room.
+    /// Reports about metadata and reads never take up room.
     fn leave(&self, report: NotifyResult<Event>) {
         match report {
             Ok(event) => {
@@ -277,8 +277,11 @@ async fn reached(deadline: Option<Instant>) {
     }
 }
 
-/// Translates one report of the monitor. Reports about metadata and access
+/// Translates one report of the monitor. Reports about metadata and reads
 /// say nothing about content and are dropped.
+///
+/// A file closed after being open for writing counts as changed: content
+/// written through a memory map is reported in no other way.
 fn fs_events(event: &Event) -> Vec<FsEvent> {
     if event.need_rescan() {
         return vec![FsEvent::Overflow];
@@ -295,9 +298,8 @@ fn fs_events(event: &Event) -> Vec<FsEvent> {
         EventKind::Any
         | EventKind::Create(_)
         | EventKind::Remove(_)
-        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_)) => {
-            changed()
-        }
+        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_))
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => changed(),
         _ => Vec::new(),
     }
 }
@@ -365,7 +367,7 @@ mod tests {
     use crate::path::AbsolutePath;
     use async_trait::async_trait;
     use futures::future::BoxFuture;
-    use notify::event::{AccessKind, CreateKind, Flag, MetadataKind, RenameMode};
+    use notify::event::{CreateKind, Flag, MetadataKind, RenameMode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -483,10 +485,17 @@ mod tests {
         );
         assert_eq!(
             fs_events(&report(
-                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
                 &["/a"]
             )),
-            []
+            [FsEvent::Changed(path("/a"))]
         );
+        for unrelated_to_content in [
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+        ] {
+            assert_eq!(fs_events(&report(unrelated_to_content, &["/a"])), []);
+        }
     }
 }
