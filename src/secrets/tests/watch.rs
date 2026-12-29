@@ -86,6 +86,29 @@ async fn a_directory_put_in_the_place_of_a_watched_one_is_watched() {
 }
 
 #[tokio::test]
+async fn a_directory_put_in_the_place_of_a_file_in_a_tree_is_followed() {
+    let fx = Fixture::new();
+    let entry = fx.template("app/entry", "{{ test:user }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    watched(manager, async {
+        std::fs::remove_file(&entry).unwrap();
+        fx.template("app/entry/first", "first {{ test:user }}");
+        wait_for_content(&fx.out().join("entry/first"), Some("first admin")).await;
+
+        // A file written into a directory made after that batch is only
+        // reported while the monitor still follows what is created here.
+        std::fs::create_dir(entry.join("later")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fx.template("app/entry/later/key", "later {{ test:user }}");
+        wait_for_content(&fx.out().join("entry/later/key"), Some("later admin")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_file_found_in_a_directory_source_is_watched_itself_where_it_can_be() {
     let fx = Fixture::new();
     let key = fx.template("app/key", "{{ test:user }}");

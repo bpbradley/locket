@@ -64,21 +64,23 @@ impl Watches {
         *held = (*held).max(depth);
     }
 
-    /// What to register with the monitor. A directory beneath a recursive
-    /// watch is left out: registering it again would make some monitors
-    /// stop following the directories created inside it.
-    pub fn targets(&self) -> impl Iterator<Item = (&AbsolutePath, Depth)> {
-        let dirs = self
-            .dirs
+    /// The directories to register with the monitor. One beneath a
+    /// recursive watch is left out: registering it again would make some
+    /// monitors stop following the directories created inside it.
+    pub fn directories(&self) -> impl Iterator<Item = (&AbsolutePath, Depth)> {
+        self.dirs
             .iter()
             .filter(|(dir, _)| !self.covered(dir))
-            .map(|(dir, depth)| (dir, *depth));
-        let files = self.files.iter().map(|file| (file, Depth::Shallow));
-        dirs.chain(files)
+            .map(|(dir, depth)| (dir, *depth))
+    }
+
+    /// The files to register on their own, each of which has to be there.
+    pub fn files(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.files.iter()
     }
 
     /// The files of trees to register on their own, where the monitor
-    /// allows it. A file that [`Watches::targets`] names is left out.
+    /// allows it. A file that [`Watches::files`] names is left out.
     pub fn members(&self) -> impl Iterator<Item = &AbsolutePath> {
         self.members.difference(&self.files)
     }
@@ -110,20 +112,26 @@ mod tests {
         other.tree(AbsolutePath::new("/srv/conf"));
         watches.merge(other);
 
-        let targets: Vec<_> = watches
-            .targets()
+        let directories: Vec<_> = watches
+            .directories()
             .map(|(path, depth)| (path.to_str().unwrap(), depth))
             .collect();
         assert_eq!(
-            targets,
+            directories,
             [
                 ("/etc/app", Depth::Shallow),
                 ("/srv/conf", Depth::Recursive),
                 ("/tpl", Depth::Recursive),
-                ("/etc/app/app.env", Depth::Shallow),
-                ("/etc/app/other.env", Depth::Shallow),
-                ("/srv/conf/one", Depth::Shallow),
-                ("/tpl/sub/pinned", Depth::Shallow),
+            ]
+        );
+        let files: Vec<_> = watches.files().map(|path| path.to_str().unwrap()).collect();
+        assert_eq!(
+            files,
+            [
+                "/etc/app/app.env",
+                "/etc/app/other.env",
+                "/srv/conf/one",
+                "/tpl/sub/pinned",
             ]
         );
         let members: Vec<_> = watches

@@ -7,12 +7,14 @@
 //! Implementers provide a `EventHandler` trait to specify which paths to watch
 //! and how to handle the resulting events.
 
-use crate::events::{Changes, Depth, EventHandler, FsEvent, FsEventRegistry, Watches};
-use crate::path::AbsolutePath;
+mod registered;
+
+use crate::events::{EventHandler, FsEvent, FsEventRegistry};
 use notify::{
-    Config, Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher,
+    Config, Event, RecommendedWatcher, Result as NotifyResult, Watcher,
     event::{AccessKind, AccessMode, EventKind, ModifyKind},
 };
+use registered::Registered;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,27 +147,8 @@ impl<H: EventHandler> FsWatcher<H> {
         // A directory reached through a link would be reported under the
         // link's name, and nothing beneath a tree is read through a link.
         let config = Config::default().with_follow_symlinks(false);
-        let mut watcher = RecommendedWatcher::new(move |report| inbox.leave(report), config)?;
-        let watches = self.handler.watches();
-        for (path, depth) in watches.targets() {
-            if !path.exists() {
-                return Err(WatchError::SourceMissing(path.to_path_buf()));
-            }
-            watcher.watch(path, mode(depth))?;
-            info!(?path, ?depth, "watching for changes");
-        }
-
-        let refused: Vec<notify::Error> = watches
-            .members()
-            .filter_map(|file| watcher.watch(file, RecursiveMode::NonRecursive).err())
-            .collect();
-        if let Some(error) = refused.first() {
-            warn!(
-                files = refused.len(),
-                %error,
-                "could not watch every file of a directory source on its own; a write made through another name for such a file, like a single file mounted into a container, goes unseen"
-            );
-        }
+        let monitor = RecommendedWatcher::new(move |report| inbox.leave(report), config)?;
+        let mut registered = Registered::new(monitor, &self.handler.watches())?;
 
         loop {
             debug!("waiting for fs event");
@@ -199,7 +182,7 @@ impl<H: EventHandler> FsWatcher<H> {
             // Enter debounce loop to coalesce rapid successive events
             match self.debounce_loop(&mut reports).await? {
                 ControlFlow::Continue => {
-                    self.flush_events(&mut watcher, &watches).await?;
+                    self.flush_events(&mut registered).await?;
                 }
                 ControlFlow::Break => {
                     info!("exiting watcher loop.");
@@ -251,8 +234,7 @@ impl<H: EventHandler> FsWatcher<H> {
     /// Flush the registered events to the handler for processing
     async fn flush_events(
         &mut self,
-        monitor: &mut RecommendedWatcher,
-        watches: &Watches,
+        registered: &mut Registered<RecommendedWatcher>,
     ) -> Result<(), WatchError> {
         if self.events.is_empty() {
             return Ok(());
@@ -265,36 +247,9 @@ impl<H: EventHandler> FsWatcher<H> {
             "processing batched fs events"
         );
 
-        renew(monitor, watches, &changes);
+        registered.renew(&changes);
         self.handler.handle(&changes).await?;
         Ok(())
-    }
-}
-
-fn mode(depth: Depth) -> RecursiveMode {
-    match depth {
-        Depth::Shallow => RecursiveMode::NonRecursive,
-        Depth::Recursive => RecursiveMode::Recursive,
-    }
-}
-
-/// Registers again every watched path that `changes` names and that is
-/// there now. The monitor follows what was at a path when it was
-/// registered, so a file or directory put in its place is not watched
-/// until then.
-///
-/// This comes before the handler looks at the batch, so nothing written
-/// after its look goes unreported.
-fn renew(monitor: &mut RecommendedWatcher, watches: &Watches, changes: &Changes) {
-    let replaced =
-        |path: &AbsolutePath| changes.affects(|touched| touched == path) && path.exists();
-    let targets = watches.targets();
-    let members = watches.members().map(|file| (file, Depth::Shallow));
-
-    for (path, depth) in targets.chain(members).filter(|(path, _)| replaced(path)) {
-        if let Err(error) = monitor.watch(path, mode(depth)) {
-            warn!(?path, %error, "could not watch a replaced path again");
-        }
     }
 }
 
@@ -392,7 +347,8 @@ impl Default for DebounceDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{HandlerError, StoppableHandler};
+    use crate::events::{Changes, HandlerError, StoppableHandler, Watches};
+    use crate::path::AbsolutePath;
     use async_trait::async_trait;
     use futures::future::BoxFuture;
     use notify::event::{CreateKind, Flag, MetadataKind, RenameMode};
