@@ -58,6 +58,13 @@ impl Dir {
         })
     }
 
+    /// Opens `name` for reading. A link is refused, not followed, and
+    /// nothing that is not a regular file makes this wait.
+    pub(super) fn file(&self, name: &OsStr) -> io::Result<File> {
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        Ok(File::from(openat(self, name, flags, Mode::empty())?))
+    }
+
     /// Creates a new, uniquely named file with exactly `permissions`.
     pub(super) fn create_temporary(&self, permissions: FsMode) -> io::Result<(File, OsString)> {
         let flags =

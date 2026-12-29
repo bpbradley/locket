@@ -8,11 +8,13 @@ use crate::path::ConfinedFile;
 use clap::Args;
 use locket_derive::LayeredConfig;
 use nix::unistd::{Gid, Uid};
+use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{self, Write};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
@@ -114,6 +116,45 @@ pub fn remove(target: &ConfinedFile, keep: &Path) -> Result<(), WriterError> {
     match Entry::existing(target)? {
         Some(entry) => entry.remove(keep),
         None => Ok(()),
+    }
+}
+
+/// What is already at the name an output is written to.
+struct Existing {
+    file: File,
+    metadata: Metadata,
+}
+
+impl Existing {
+    fn open(entry: &Entry<'_>) -> io::Result<Self> {
+        let file = entry.dir.file(entry.name)?;
+        let metadata = file.metadata()?;
+        Ok(Self { file, metadata })
+    }
+
+    fn is_file_with(&self, mode: FsMode, owner: Option<FsOwner>) -> bool {
+        let owned = owner.is_none_or(|owner| {
+            (self.metadata.uid(), self.metadata.gid()) == (owner.uid, owner.gid)
+        });
+        self.metadata.is_file() && self.metadata.mode() & 0o7777 == u32::from(mode) && owned
+    }
+
+    /// What is read is a secret and is wiped.
+    fn holds(mut self, mut bytes: &[u8]) -> io::Result<bool> {
+        if self.metadata.len() != bytes.len() as u64 {
+            return Ok(false);
+        }
+        let mut read = Zeroizing::new([0u8; 8192]);
+        loop {
+            let count = self.file.read(&mut read[..])?;
+            if count == 0 {
+                return Ok(bytes.is_empty());
+            }
+            match bytes.split_at_checked(count) {
+                Some((expected, rest)) if read[..count] == *expected => bytes = rest,
+                _ => return Ok(false),
+            }
+        }
     }
 }
 
@@ -240,8 +281,15 @@ impl FileWriter {
     /// This ensures that consumers never see a partially written file.
     /// Directories that are missing are created with the configured mode
     /// and owner. Directories that exist are left as they are.
+    ///
+    /// A file that is already what this write would leave is not written
+    /// again, so whoever watches it is told of a change only when there
+    /// is one.
     pub fn atomic_write(&self, output: &ConfinedFile, bytes: &[u8]) -> Result<(), WriterError> {
         let entry = self.entry(output)?;
+        if self.is_up_to_date(&entry, bytes) {
+            return Ok(());
+        }
 
         let mut temporary = Temporary::create(&entry.dir, self.file_mode)?;
         temporary.file.write_all(bytes)?;
@@ -255,6 +303,16 @@ impl FileWriter {
             tracing::warn!(dst = ?output.path(), %error, "could not sync the directory of a written file");
         }
         Ok(())
+    }
+
+    /// Whether `entry` is already the file this write would leave. One
+    /// that cannot be read is not.
+    fn is_up_to_date(&self, entry: &Entry<'_>, bytes: &[u8]) -> bool {
+        Existing::open(entry)
+            .and_then(|existing| {
+                Ok(existing.is_file_with(self.file_mode, self.user) && existing.holds(bytes)?)
+            })
+            .unwrap_or(false)
     }
 
     /// The entry for `target`, creating the root and every directory on the
@@ -588,6 +646,30 @@ mod tests {
 
         // Mask 0o777 to ignore file type bits
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_file_that_is_already_what_would_be_written_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("key");
+        let written = |writer: FileWriter, content: &[u8]| {
+            writer.atomic_write(&beside(&output), content).unwrap();
+            let found = fs::metadata(&output).unwrap();
+            (found.ino(), found.permissions().mode() & 0o7777)
+        };
+
+        let (first, _) = written(FileWriter::default(), b"content");
+        assert_eq!(written(FileWriter::default(), b"content").0, first);
+
+        // Every write goes to a new file that takes the place of the old.
+        let (changed, _) = written(FileWriter::default(), b"changed");
+        assert_ne!(changed, first);
+        assert_eq!(fs::read(&output).unwrap(), b"changed");
+
+        let readable = FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
+        let (reowned, mode) = written(readable, b"changed");
+        assert_ne!(reowned, changed);
+        assert_eq!(mode, 0o644);
     }
 
     #[test]
