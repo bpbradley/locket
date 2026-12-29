@@ -9,7 +9,7 @@
 //! * The secret key is required and is encoded in the path component.
 //! * The environment slug, path, project ID, and secret type are optional query parameters, which override defaults.
 //!
-use super::{Extract, ReferenceSyntax, SecretReference};
+use super::{Extract, ReferenceUrl, SecretReference, UrlReference, UrlReferenceError, url_syntax};
 use clap::ValueEnum;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -37,9 +37,6 @@ static PATH_RE: LazyLock<Regex> =
 /// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum InfisicalParseError {
-    #[error("reference must start with 'infisical://'")]
-    InvalidScheme,
-
     #[error("missing secret key in path")]
     MissingKey,
 
@@ -48,9 +45,6 @@ pub enum InfisicalParseError {
     )]
     KeyAsHost,
 
-    #[error("invalid URL format: {0}")]
-    Url(#[from] url::ParseError),
-
     #[error("utf8 decode error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
 
@@ -58,7 +52,7 @@ pub enum InfisicalParseError {
     Validation(#[from] ValidationError),
 
     #[error("invalid query parameters")]
-    QueryParam(#[from] serde_urlencoded::de::Error),
+    QueryParam,
 }
 
 #[derive(Debug, Error)]
@@ -88,18 +82,6 @@ impl From<InfisicalReference> for SecretReference {
     }
 }
 
-impl ReferenceSyntax for InfisicalReference {
-    fn try_parse(raw: &str) -> Option<Self> {
-        Self::from_str(raw)
-            .inspect_err(|e| {
-                if !matches!(e, InfisicalParseError::InvalidScheme) {
-                    tracing::warn!("text that opens like an Infisical reference is not one: {e}");
-                }
-            })
-            .ok()
-    }
-}
-
 impl Extract for InfisicalReference {
     fn extract(r: &SecretReference) -> Option<&Self> {
         #[allow(unreachable_patterns)]
@@ -111,15 +93,18 @@ impl Extract for InfisicalReference {
 }
 
 impl FromStr for InfisicalReference {
-    type Err = InfisicalParseError;
+    type Err = UrlReferenceError<InfisicalParseError>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if !s.starts_with("infisical://") {
-            return Err(InfisicalParseError::InvalidScheme);
-        }
+        url_syntax::parse(s)
+    }
+}
 
-        let url = Url::parse(s)?;
+impl UrlReference for InfisicalReference {
+    const SCHEME: &'static str = "infisical";
+    type Err = InfisicalParseError;
 
+    fn from_url(url: &ReferenceUrl<'_>) -> Result<Self, Self::Err> {
         if url.host_str().is_some() && (url.path() == "/" || url.path().is_empty()) {
             return Err(InfisicalParseError::KeyAsHost);
         }
@@ -139,7 +124,9 @@ impl FromStr for InfisicalReference {
         let key =
             InfisicalSecretKey::parse(decoded_key).map_err(InfisicalParseError::Validation)?;
 
-        let options: InfisicalOptions = serde_urlencoded::from_str(url.query().unwrap_or(""))?;
+        // The decoder's own error quotes the value it could not read.
+        let options: InfisicalOptions = serde_urlencoded::from_str(url.query().unwrap_or(""))
+            .map_err(|_| InfisicalParseError::QueryParam)?;
 
         Ok(Self { key, options })
     }
@@ -418,7 +405,9 @@ mod tests {
 
         assert!(matches!(
             err,
-            Err(InfisicalParseError::Validation(ValidationError::Key))
+            Err(UrlReferenceError::Parts(InfisicalParseError::Validation(
+                ValidationError::Key
+            )))
         ));
     }
 
@@ -428,7 +417,9 @@ mod tests {
         let err = InfisicalReference::from_str(raw);
         assert!(matches!(
             err,
-            Err(InfisicalParseError::Validation(ValidationError::Key))
+            Err(UrlReferenceError::Parts(InfisicalParseError::Validation(
+                ValidationError::Key
+            )))
         ));
     }
 
@@ -487,7 +478,7 @@ mod tests {
 
         assert!(matches!(
             err.unwrap_err(),
-            InfisicalParseError::QueryParam(_)
+            UrlReferenceError::Parts(InfisicalParseError::QueryParam)
         ));
 
         let raw = "infisical:///key?type=SHARED";
