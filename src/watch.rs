@@ -79,12 +79,21 @@ impl Inbox {
             Ok(event) => {
                 for event in fs_events(&event) {
                     if self.queue.try_send(event).is_err() {
-                        self.lost.store(true, Ordering::SeqCst);
+                        self.lose();
                     }
                 }
             }
             Err(error) => warn!(?error, "notify internal error"),
         }
+    }
+
+    /// Report is lost. The loop may have emptied the queue since it
+    /// was found full and be waiting on it, where the mark alone would go
+    /// unseen until the next report. Whatever the queue holds once the mark
+    /// is set wakes the loop, which then finds the mark.
+    fn lose(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+        let _ = self.queue.try_send(FsEvent::Overflow);
     }
 }
 
@@ -437,6 +446,20 @@ mod tests {
             reports.next().await,
             Some(FsEvent::Changed(AbsolutePath::new("/a")))
         );
+    }
+
+    #[tokio::test]
+    async fn a_mark_left_while_the_loop_waits_wakes_it() {
+        let (inbox, mut reports) = queue(1);
+        let waiting = tokio::spawn(async move { reports.next().await });
+        tokio::task::yield_now().await;
+
+        inbox.lose();
+
+        let woken = time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the loop does not wait for another report");
+        assert_eq!(woken.expect("the loop ran"), Some(FsEvent::Overflow));
     }
 
     #[test]
