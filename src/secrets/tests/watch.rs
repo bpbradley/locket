@@ -43,16 +43,44 @@ async fn a_file_source_is_watched_itself_and_through_its_directory() {
         wait_for_content(&output, Some("hunter2")).await;
 
         // Saved the way most editors do: written beside, then renamed over.
-        // From here on only the watch on the directory reports anything.
+        // Only the watch on the directory reports this.
         let draft = fx.template("key.draft", "replaced {{ test:user }}");
         std::fs::rename(&draft, &key).unwrap();
         wait_for_content(&output, Some("replaced admin")).await;
+
+        // The file put in its place is watched itself as well.
+        let alias = fx.root().join("alias-of-replacement");
+        std::fs::hard_link(&key, &alias).unwrap();
+        std::fs::write(&alias, "{{ test:pass }}").unwrap();
+        wait_for_content(&output, Some("hunter2")).await;
 
         std::fs::remove_file(&key).unwrap();
         wait_for_content(&output, None).await;
 
         std::fs::write(&key, "{{ test:user }}").unwrap();
         wait_for_content(&output, Some("admin")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_directory_put_in_the_place_of_a_watched_one_is_watched() {
+    let fx = Fixture::new();
+    let key = fx.template("conf/key", "{{ test:user }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/conf/key"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    let output = fx.out().join("key");
+    watched(manager, async {
+        let conf = key.parent().unwrap();
+        let next = fx.template("next/key", "next {{ test:user }}");
+        std::fs::rename(conf, conf.with_file_name("old")).unwrap();
+        std::fs::rename(next.parent().unwrap(), conf).unwrap();
+        wait_for_content(&output, Some("next admin")).await;
+
+        std::fs::write(&key, "edited {{ test:user }}").unwrap();
+        wait_for_content(&output, Some("edited admin")).await;
     })
     .await;
 }
