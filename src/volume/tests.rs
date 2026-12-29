@@ -9,17 +9,20 @@ use super::config::{MountConfig, VolumeArgs};
 use super::driver::VolumeDriver;
 use super::error::PluginError;
 use super::mount::{Mounter, tmpfs_options};
-use super::providers::ProviderSource;
+use super::providers::{ProviderSource, TimeLimited};
 use super::registry::VolumeRegistry;
 use super::types::{DockerOptions, MountId, VolumeName};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
-use crate::provider::{ProviderArgs, ProviderError, SecretsProvider};
+use crate::provider::{
+    ProviderArgs, ProviderError, ReferenceParser, SecretReference, SecretsProvider,
+};
 use crate::secrets::{NonZeroMemSize, SecretError};
 use crate::testing::{Fixture, MockProvider, tree};
 use crate::write::FsOwner;
 use async_trait::async_trait;
-use std::collections::HashSet;
+use secrecy::SecretString;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -137,12 +140,16 @@ impl Host {
 
     /// Starts the plugin over whatever an earlier start left behind.
     async fn start(&self) -> VolumeRegistry {
+        self.start_with(self.providers.clone()).await
+    }
+
+    async fn start_with(&self, providers: Arc<dyn ProviderSource>) -> VolumeRegistry {
         VolumeRegistry::with_backends(
             AbsolutePath::new(self.fx.root().join("state")),
             AbsolutePath::new(self.fx.root().join("run")),
             VolumeArgs::default(),
             self.mounter.clone(),
-            self.providers.clone(),
+            providers,
         )
         .await
         .unwrap()

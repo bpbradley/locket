@@ -254,6 +254,65 @@ async fn a_mount_request_dropped_half_way_leaves_the_volume_usable() {
 }
 
 #[tokio::test]
+async fn a_provider_that_never_answers_fails_the_mount_after_a_time() {
+    let host = Host::new();
+    let limit = std::time::Duration::from_millis(20);
+    let registry = host
+        .start_with(Arc::new(TimeLimited::new(host.providers.clone(), limit)))
+        .await;
+    let app = name("app");
+    registry
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    host.providers.stalled.store(true, Ordering::SeqCst);
+    let result = registry.mount(&app, &mount_id()).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(PluginError::Locket(LocketError::Provider(
+                ProviderError::TimedOut(_)
+            )))
+        ),
+        "{result:?}"
+    );
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+}
+
+#[tokio::test]
+async fn a_fetch_that_gets_no_answer_fails_after_a_time() {
+    struct Silent;
+
+    impl ReferenceParser for Silent {
+        fn parse(&self, _: &str) -> Option<SecretReference> {
+            None
+        }
+    }
+
+    #[async_trait]
+    impl SecretsProvider for Silent {
+        async fn fetch_map(
+            &self,
+            _: &[SecretReference],
+        ) -> Result<HashMap<SecretReference, SecretString>, ProviderError> {
+            std::future::pending().await
+        }
+    }
+
+    let silent: Arc<dyn SecretsProvider> = Arc::new(Silent);
+    let provider = TimeLimited::new(silent, std::time::Duration::from_millis(20));
+
+    let answer = provider.fetch_map(&[]).await;
+
+    assert!(matches!(answer, Err(ProviderError::TimedOut(_))));
+}
+
+#[tokio::test]
 async fn a_failed_save_undoes_only_what_the_request_added() {
     let host = Host::new();
     let registry = host.start().await;

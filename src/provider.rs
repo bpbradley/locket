@@ -75,6 +75,10 @@ pub enum ProviderError {
     #[error("rate limited")]
     RateLimit,
 
+    /// The caller gave up waiting
+    #[error("the provider did not answer within {0:?}")]
+    TimedOut(std::time::Duration),
+
     /// Generic error
     #[error("{0}")]
     Other(String),

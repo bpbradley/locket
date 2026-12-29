@@ -6,7 +6,7 @@ use super::{
     driver::VolumeDriver,
     error::PluginError,
     mount::{Mounter, TmpfsMounter},
-    providers::{ProviderSource, SharedProviders},
+    providers::{PATIENCE, ProviderSource, SharedProviders, TimeLimited},
     state::{StateFile, VolumeRecord},
     types::{DockerOptions, MountId, VolumeName},
 };
@@ -97,7 +97,7 @@ impl VolumeRegistry {
             runtime_dir,
             defaults,
             Arc::new(TmpfsMounter),
-            Arc::new(SharedProviders::default()),
+            Arc::new(TimeLimited::new(SharedProviders::default(), PATIENCE)),
         )
         .await
     }
