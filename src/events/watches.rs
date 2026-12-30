@@ -1,6 +1,6 @@
 //! The paths a handler asks the filesystem monitor to watch.
 
-use crate::path::AbsolutePath;
+use crate::path::{AbsolutePath, CanonicalPath};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -14,6 +14,7 @@ pub enum Depth {
 }
 
 /// What to watch, with each directory at the greatest depth asked for.
+/// Nothing is watched through a link, so only canonical paths are taken.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Watches {
     dirs: BTreeMap<AbsolutePath, Depth>,
@@ -23,7 +24,7 @@ pub struct Watches {
 
 impl Watches {
     /// Reports every change beneath `dir`.
-    pub fn tree(&mut self, dir: impl Into<AbsolutePath>) {
+    pub fn tree(&mut self, dir: CanonicalPath) {
         self.dir(dir.into(), Depth::Recursive);
     }
 
@@ -32,16 +33,12 @@ impl Watches {
     /// deleted or replaced by a rename, which is how most editors save. The
     /// one on its directory never hears of a write made through another
     /// name for the file, such as a single file mounted into a container.
-    ///
-    /// The directory reports the siblings of `file` too, so a handler has
-    /// to pick out the paths it reads.
-    pub fn file(&mut self, file: impl AsRef<Path>) {
-        let file = AbsolutePath::new(file);
+    pub fn file(&mut self, file: CanonicalPath) {
         // Only the root has no parent, and the root is not a file.
         if let Some(dir) = file.parent() {
             self.dir(dir, Depth::Shallow);
         }
-        self.files.insert(file);
+        self.files.insert(file.into());
     }
 
     /// Reports a write to `file`, found beneath a watched tree, that is
@@ -65,8 +62,7 @@ impl Watches {
     }
 
     /// The directories to register with the monitor. One beneath a
-    /// recursive watch is left out: registering it again would make some
-    /// monitors stop following the directories created inside it.
+    /// recursive watch is left out, since that watch covers it.
     pub fn directories(&self) -> impl Iterator<Item = (&AbsolutePath, Depth)> {
         self.dirs
             .iter()
@@ -95,49 +91,48 @@ impl Watches {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Fixture;
 
     #[test]
     fn overlapping_directories_are_registered_once_at_the_greatest_depth() {
+        let fx = Fixture::new();
+        let file = |rel: &str| CanonicalPath::try_new(fx.write(rel, "")).unwrap();
+        let dir = |rel: &str| CanonicalPath::try_new(fx.root().join(rel)).unwrap();
+        let path = |rel: &str| AbsolutePath::new(fx.root().join(rel));
+
         let mut watches = Watches::default();
-        watches.file("/etc/app/app.env");
-        watches.file("/etc/app/other.env");
-        watches.tree(AbsolutePath::new("/tpl"));
-        watches.file("/tpl/sub/pinned");
-        watches.tree(AbsolutePath::new("/tpl/sub/deeper"));
-        watches.member("/tpl/sub/pinned");
-        watches.member("/tpl/found");
+        watches.file(file("app/app.env"));
+        watches.file(file("app/other.env"));
+        watches.file(file("tpl/sub/pinned"));
+        watches.tree(dir("tpl"));
+        file("tpl/sub/deeper/file");
+        watches.tree(dir("tpl/sub/deeper"));
+        watches.member(path("tpl/sub/pinned"));
+        watches.member(path("tpl/found"));
 
         let mut other = Watches::default();
-        other.file("/srv/conf/one");
-        other.tree(AbsolutePath::new("/srv/conf"));
+        other.file(file("conf/one"));
+        other.tree(dir("conf"));
         watches.merge(other);
 
         let directories: Vec<_> = watches
             .directories()
-            .map(|(path, depth)| (path.to_str().unwrap(), depth))
+            .map(|(dir, depth)| (dir.clone(), depth))
             .collect();
         assert_eq!(
             directories,
             [
-                ("/etc/app", Depth::Shallow),
-                ("/srv/conf", Depth::Recursive),
-                ("/tpl", Depth::Recursive),
+                (path("app"), Depth::Shallow),
+                (path("conf"), Depth::Recursive),
+                (path("tpl"), Depth::Recursive),
             ]
         );
-        let files: Vec<_> = watches.files().map(|path| path.to_str().unwrap()).collect();
+        let files: Vec<_> = watches.files().cloned().collect();
         assert_eq!(
             files,
-            [
-                "/etc/app/app.env",
-                "/etc/app/other.env",
-                "/srv/conf/one",
-                "/tpl/sub/pinned",
-            ]
+            ["app/app.env", "app/other.env", "conf/one", "tpl/sub/pinned"].map(path)
         );
-        let members: Vec<_> = watches
-            .members()
-            .map(|path| path.to_str().unwrap())
-            .collect();
-        assert_eq!(members, ["/tpl/found"]);
+        let members: Vec<_> = watches.members().cloned().collect();
+        assert_eq!(members, [path("tpl/found")]);
     }
 }

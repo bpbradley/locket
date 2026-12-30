@@ -5,6 +5,7 @@ use notify::{
     Event, EventKindMask, Result as NotifyResult,
     event::{AccessKind, AccessMode, EventKind, ModifyKind},
 };
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc;
@@ -74,11 +75,12 @@ pub(super) fn channel(room: usize) -> (Inbox, Reports) {
 }
 
 impl Inbox {
-    /// Reports about metadata and reads never take up room.
-    pub(super) fn leave(&self, report: NotifyResult<Event>) {
+    /// Only what is said about content, at a path that `concerns` someone,
+    /// takes up room and wakes the loop.
+    pub(super) fn leave(&self, report: NotifyResult<Event>, concerns: impl Fn(&Path) -> bool) {
         match report {
             Ok(event) => {
-                for event in fs_events(&event) {
+                for event in fs_events(&event, concerns) {
                     if self.queue.try_send(event).is_err() {
                         self.lose();
                     }
@@ -123,7 +125,7 @@ impl Reports {
 ///
 /// A file closed after being open for writing counts as changed: content
 /// written through a memory map is reported in no other way.
-fn fs_events(event: &Event) -> Vec<FsEvent> {
+fn fs_events(event: &Event, concerns: impl Fn(&Path) -> bool) -> Vec<FsEvent> {
     if event.need_rescan() {
         return vec![FsEvent::Overflow];
     }
@@ -132,7 +134,8 @@ fn fs_events(event: &Event) -> Vec<FsEvent> {
         event
             .paths
             .iter()
-            .map(|p| FsEvent::Changed(p.into()))
+            .filter(|path| concerns(path))
+            .map(|path| FsEvent::Changed(path.into()))
             .collect()
     };
     match &event.kind {
@@ -165,9 +168,10 @@ mod tests {
         let created = |path| Ok(report(EventKind::Create(CreateKind::File), &[path]));
         let opened = Ok(report(EventKind::Access(AccessKind::Any), &["/a"]));
 
-        inbox.leave(opened);
-        inbox.leave(created("/a"));
-        inbox.leave(created("/b"));
+        inbox.leave(opened, |_| true);
+        inbox.leave(created("/ignored"), |path| path != "/ignored");
+        inbox.leave(created("/a"), |_| true);
+        inbox.leave(created("/b"), |_| true);
 
         assert_eq!(reports.next().await, Some(FsEvent::Overflow));
         assert_eq!(
@@ -193,24 +197,25 @@ mod tests {
     #[test]
     fn reports_name_the_paths_to_look_at() {
         let path = AbsolutePath::new;
+        let fs_events = |event| fs_events(&event, |_| true);
 
         assert_eq!(
-            fs_events(&report(EventKind::Create(CreateKind::File), &["/a"])),
+            fs_events(report(EventKind::Create(CreateKind::File), &["/a"])),
             [FsEvent::Changed(path("/a"))]
         );
         assert_eq!(
-            fs_events(&report(
+            fs_events(report(
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
                 &["/a", "/b"]
             )),
             [FsEvent::Changed(path("/a")), FsEvent::Changed(path("/b"))]
         );
         assert_eq!(
-            fs_events(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            fs_events(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
             [FsEvent::Overflow]
         );
         assert_eq!(
-            fs_events(&report(
+            fs_events(report(
                 EventKind::Access(AccessKind::Close(AccessMode::Write)),
                 &["/a"]
             )),
@@ -221,7 +226,7 @@ mod tests {
             EventKind::Access(AccessKind::Close(AccessMode::Read)),
             EventKind::Access(AccessKind::Open(AccessMode::Any)),
         ] {
-            assert_eq!(fs_events(&report(unrelated_to_content, &["/a"])), []);
+            assert_eq!(fs_events(report(unrelated_to_content, &["/a"])), []);
         }
     }
 }

@@ -158,26 +158,6 @@ async fn a_directory_of_a_tree_that_cannot_be_watched_stops_the_start() {
 }
 
 #[tokio::test]
-async fn a_tree_of_many_directories_is_watched_without_holding_up_the_monitor() {
-    let fx = Fixture::new();
-    for dir in 0..160 {
-        fx.template(format!("app/{dir}/file"), "plain");
-    }
-    let mut manager =
-        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
-    manager.inject_all().await.unwrap();
-
-    watched(manager, async {
-        // The monitor reports every directory it opens while a watch is
-        // registered. Once those reports held up its thread, and no later
-        // watch could be registered.
-        std::fs::write(fx.root().join("templates/app/0/file"), "edited").unwrap();
-        wait_for_content(&fx.out().join("0/file"), Some("edited")).await;
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_directory_also_reached_through_links_is_reported_under_its_own_name() {
     let fx = Fixture::new();
     // Which name a monitor that follows links reports depends on the

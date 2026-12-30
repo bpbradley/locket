@@ -227,11 +227,8 @@ impl EnvManager {
     /// This is primarily used by the filesystem watcher to register watches
     /// on `.env` files, ensuring the process environment can be updated if the source changes.
     /// This will return all paths that were registered with the manager, even if they no longer exist.
-    pub fn files(&self) -> Vec<AbsolutePath> {
-        self.plan
-            .files()
-            .map(|path| AbsolutePath::from(path.clone()))
-            .collect()
+    pub fn files(&self) -> impl Iterator<Item = &CanonicalPath> {
+        self.plan.files()
     }
 
     /// Whether a change at `path` can change what a planned file reads:

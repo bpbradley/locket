@@ -7,13 +7,11 @@
 //! Implementers provide a `EventHandler` trait to specify which paths to watch
 //! and how to handle the resulting events.
 
-mod registered;
+mod monitor;
 mod reports;
 
 use crate::events::{EventHandler, FsEventRegistry};
-use notify::{Config, RecommendedWatcher, Watcher};
-use registered::Registered;
-use reports::{REPORTED, ROOM, Reports, channel};
+use monitor::Monitor;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
@@ -76,17 +74,7 @@ impl<H: EventHandler> FsWatcher<H> {
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
-        let (inbox, mut reports) = channel(ROOM);
-        // A directory reached through a link would be reported under the
-        // link's name, and nothing beneath a tree is read through a link.
-        let config = Config::default()
-            .with_follow_symlinks(false)
-            .with_event_kinds(REPORTED);
-        let monitor = RecommendedWatcher::new(move |report| inbox.leave(report), config)?;
-        let mut registered = Registered::new(monitor, &self.handler.watches())?;
-        if let Some(error) = reports.failure() {
-            return Err(error.into());
-        }
+        let mut monitor = Monitor::new(&self.handler.watches())?;
 
         loop {
             debug!("waiting for fs event");
@@ -103,7 +91,7 @@ impl<H: EventHandler> FsWatcher<H> {
                         Err(e) => return Err(WatchError::Handler(e)),
                     }
                 }
-                report = reports.next() => {
+                report = monitor.next() => {
                     match report {
                         Some(event) => event,
                         None => return Err(WatchError::Disconnected),
@@ -118,9 +106,9 @@ impl<H: EventHandler> FsWatcher<H> {
             self.events.register(event);
 
             // Enter debounce loop to coalesce rapid successive events
-            match self.debounce_loop(&mut reports).await? {
+            match self.debounce_loop(&mut monitor).await? {
                 ControlFlow::Continue => {
-                    self.flush_events(&mut registered).await?;
+                    self.flush_events(&mut monitor).await?;
                 }
                 ControlFlow::Break => {
                     info!("exiting watcher loop.");
@@ -132,7 +120,7 @@ impl<H: EventHandler> FsWatcher<H> {
     }
 
     /// Debounce loop to wait for a quiet period before processing events so as not to overwhelm the handler
-    async fn debounce_loop(&mut self, reports: &mut Reports) -> Result<ControlFlow, WatchError> {
+    async fn debounce_loop(&mut self, monitor: &mut Monitor) -> Result<ControlFlow, WatchError> {
         debug!("Debouncing events for {:?}", self.debounce);
         let deadline = Instant::now() + self.debounce;
 
@@ -156,7 +144,7 @@ impl<H: EventHandler> FsWatcher<H> {
                     }
                 }
                 // New event received before timeout.
-                report = reports.next() => {
+                report = monitor.next() => {
                     match report {
                         Some(event) => {
                             self.events.register(event);
@@ -170,10 +158,7 @@ impl<H: EventHandler> FsWatcher<H> {
     }
 
     /// Flush the registered events to the handler for processing
-    async fn flush_events(
-        &mut self,
-        registered: &mut Registered<RecommendedWatcher>,
-    ) -> Result<(), WatchError> {
+    async fn flush_events(&mut self, monitor: &mut Monitor) -> Result<(), WatchError> {
         if self.events.is_empty() {
             return Ok(());
         }
@@ -185,7 +170,7 @@ impl<H: EventHandler> FsWatcher<H> {
             "processing batched fs events"
         );
 
-        registered.renew(&changes);
+        monitor.follow(&changes).await;
         self.handler.handle(&changes).await?;
         Ok(())
     }

@@ -456,7 +456,7 @@ impl EventHandler for ProcessManager {
     fn watches(&self) -> Watches {
         let mut watches = Watches::default();
         for file in self.env.files() {
-            watches.file(file);
+            watches.file(file.clone());
         }
         watches
     }

@@ -235,7 +235,7 @@ impl EventHandler for SecretFileManager {
         for route in self.registry.routes().iter() {
             match route {
                 Route::Tree { source, .. } => watches.tree(source.clone()),
-                Route::File { source, .. } => watches.file(source),
+                Route::File { source, .. } => watches.file(source.clone()),
                 Route::Inline { .. } => {}
             }
         }
