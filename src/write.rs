@@ -132,11 +132,10 @@ impl Existing {
         Ok(Self { file, metadata })
     }
 
-    fn is_file_with(&self, mode: FsMode, owner: Option<FsOwner>) -> bool {
-        let owned = owner.is_none_or(|owner| {
-            (self.metadata.uid(), self.metadata.gid()) == (owner.uid, owner.gid)
-        });
-        self.metadata.is_file() && self.metadata.mode() & 0o7777 == u32::from(mode) && owned
+    fn is_file_with(&self, mode: FsMode, owner: FsOwner) -> bool {
+        self.metadata.is_file()
+            && self.metadata.mode() & 0o7777 == u32::from(mode)
+            && (self.metadata.uid(), self.metadata.gid()) == (owner.uid, owner.gid)
     }
 
     /// What is read is a secret and is wiped.
@@ -310,9 +309,22 @@ impl FileWriter {
     fn is_up_to_date(&self, entry: &Entry<'_>, bytes: &[u8]) -> bool {
         Existing::open(entry)
             .and_then(|existing| {
-                Ok(existing.is_file_with(self.file_mode, self.user) && existing.holds(bytes)?)
+                let owner = self.owner_of_new_files(&entry.dir)?;
+                Ok(existing.is_file_with(self.file_mode, owner) && existing.holds(bytes)?)
             })
             .unwrap_or(false)
+    }
+
+    /// The owner a file written into `dir` now would get: the configured
+    /// one, or whoever runs this.
+    fn owner_of_new_files(&self, dir: &Dir) -> io::Result<FsOwner> {
+        match self.user {
+            Some(user) => Ok(user),
+            None => Ok(FsOwner::new(
+                Uid::effective().as_raw(),
+                dir.group_of_new_files()?.as_raw(),
+            )),
+        }
     }
 
     /// The entry for `target`, creating the root and every directory on the
@@ -666,10 +678,19 @@ mod tests {
         assert_ne!(changed, first);
         assert_eq!(fs::read(&output).unwrap(), b"changed");
 
-        let readable = FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
-        let (reowned, mode) = written(readable, b"changed");
-        assert_ne!(reowned, changed);
+        let readable = || FileWriter::new(FsMode::new(0o644), FsMode::new(0o755));
+        let (permitted, mode) = written(readable(), b"changed");
+        assert_ne!(permitted, changed);
         assert_eq!(mode, 0o644);
+
+        // With no owner configured, a file is the running user's. Only a
+        // user in a second group can hand one to somebody else here.
+        let other = nix::unistd::getgroups().unwrap();
+        if let Some(other) = other.into_iter().find(|group| *group != getgid()) {
+            nix::unistd::chown(&output, None, Some(other)).unwrap();
+            assert_ne!(written(readable(), b"changed").0, permitted);
+            assert_eq!(fs::metadata(&output).unwrap().gid(), getgid().as_raw());
+        }
     }
 
     #[test]
@@ -785,6 +806,23 @@ mod tests {
             match err {
                 WriterError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
                 _ => panic!("Expected PermissionDenied trying to chown directory"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_file_has_the_owner_that_is_expected_of_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        for group in nix::unistd::getgroups().unwrap() {
+            for mode in [0o700, 0o2700] {
+                nix::unistd::chown(tmp.path(), None, Some(group)).unwrap();
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+                let dir = Dir::open(tmp.path()).unwrap();
+
+                let new = Temporary::create(&dir, FsMode::new(0o600)).unwrap();
+                let found = new.file.metadata().unwrap();
+                let expected = FileWriter::default().owner_of_new_files(&dir).unwrap();
+                assert_eq!((found.uid(), found.gid()), (expected.uid, expected.gid));
             }
         }
     }

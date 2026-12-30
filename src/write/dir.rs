@@ -7,8 +7,8 @@
 use super::FsMode;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
-use nix::sys::stat::{Mode, SFlag, fchmod, fstatat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
+use nix::unistd::{Gid, UnlinkatFlags, unlinkat};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
@@ -55,6 +55,18 @@ impl Dir {
     pub(super) fn is_link(&self, name: &OsStr) -> bool {
         fstatat(self, name, AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
             SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK
+        })
+    }
+
+    /// The group of a file created here by a process that doesn't set one.
+    pub(super) fn group_of_new_files(&self) -> io::Result<Gid> {
+        let stat = fstat(self)?;
+        let hands_down = !cfg!(target_os = "linux")
+            || Mode::from_bits_truncate(stat.st_mode).contains(Mode::S_ISGID);
+        Ok(if hands_down {
+            Gid::from_raw(stat.st_gid)
+        } else {
+            Gid::effective()
         })
     }
 
