@@ -317,7 +317,7 @@ impl Drop for BridgeTransport {
         self.reader.abort();
         self.writer.abort();
     }
- }
+}
 
 #[cfg(test)]
 mod tests {
