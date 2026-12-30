@@ -5,6 +5,7 @@
 //! to every destination.
 
 use crate::path::PhysicalPath;
+use crate::provider::ProviderError;
 use crate::secrets::config::InjectFailurePolicy;
 use crate::secrets::registry::{ChangeSet, Done, Materialization, Outcome, Published, Removal};
 use crate::secrets::resolve::{Resolution, Resolver, Snapshot, Text};
@@ -39,6 +40,11 @@ impl Report {
             // again. The removal arrives as an event of its own.
             OnFailure::Continue if matches!(error, SecretError::SourceMissing(_)) => {
                 debug!(%subject, "source vanished before it was read")
+            }
+            OnFailure::Continue
+                if matches!(error, SecretError::Provider(ProviderError::Interrupted)) =>
+            {
+                debug!(%subject, "stopped before the provider answered")
             }
             OnFailure::Continue => warn!(%subject, %error, "injection failed; continuing"),
         }
@@ -178,6 +184,8 @@ impl Executor {
         match self.resolver.resolve(&snapshot).await {
             Resolution::Rendered(rendered) => Ok((Text::Secret(rendered), Published::Materialized)),
             Resolution::Verbatim => Ok((snapshot.text, Published::Materialized)),
+            // Nobody waited for the answer, so the provider has not failed.
+            Resolution::Failed(e @ ProviderError::Interrupted) => Err(e.into()),
             Resolution::Failed(e) if self.policy == InjectFailurePolicy::Passthrough => {
                 warn!(
                     src = %input,

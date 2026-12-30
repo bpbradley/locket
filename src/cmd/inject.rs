@@ -1,11 +1,14 @@
 use crate::{
     cmd::config::inject::{InjectConfig, InjectMode},
     error::LocketError,
-    events,
+    events::{self, StoppableHandler},
     health::StatusFile,
+    provider::Interruptible,
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
 };
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 pub async fn inject(config: InjectConfig) -> Result<(), LocketError> {
@@ -45,9 +48,10 @@ pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
         .await
         .map_err(SecretError::Task)??;
 
-    let provider = config.provider.build().await?;
+    let stop = CancellationToken::new();
+    let provider = Interruptible::new(config.provider.build().await?, stop.clone());
 
-    let mut manager = SecretFileManager::from_plan(plan, provider);
+    let mut manager = SecretFileManager::from_plan(plan, Arc::new(provider));
 
     manager.inject_all().await?;
 
@@ -60,13 +64,16 @@ pub(super) async fn run(config: InjectConfig) -> Result<(), LocketError> {
         InjectMode::OneShot => Ok(()),
         InjectMode::Park => {
             info!("parking... (ctrl-c to exit)");
-            events::wait_for_signal(false).await;
+            events::cancel_on_signal(stop.clone(), false);
+            stop.cancelled().await;
 
             info!("shutdown complete");
             Ok(())
         }
         InjectMode::Watch => {
-            let watcher = FsWatcher::new(config.debounce, manager);
+            events::cancel_on_signal(stop.clone(), false);
+            let handler = StoppableHandler::new(manager, stop);
+            let watcher = FsWatcher::new(config.debounce, handler);
             watcher.run().await?;
             Ok(())
         }

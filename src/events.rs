@@ -13,7 +13,7 @@ use crate::path::AbsolutePath;
 use crate::{env::EnvError, process::ProcessError};
 use crate::{provider::ProviderError, secrets::SecretError};
 use async_trait::async_trait;
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture};
 use std::collections::BTreeSet;
 use std::process::ExitStatus;
 use thiserror::Error;
@@ -99,12 +99,12 @@ pub trait EventHandler: Send + Sync {
     /// This allows the reactor to proactively control the application lifecycle,
     /// such as when a managed child process exits or a specific completion condition is met.
     ///
-    /// The default implementation waits for OS termination signals (SIGINT/SIGTERM).
+    /// The loop asks again after every call, so what completes this has to
+    /// last. A signal does not, see [`cancel_on_signal`].
+    ///
+    /// The default implementation never completes.
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
-        Box::pin(async move {
-            wait_for_signal(false).await;
-            Ok(())
-        })
+        Box::pin(future::pending())
     }
 
     /// When the handler wants [`EventHandler::retry`] called, even if
@@ -153,11 +153,12 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
         let inner_wait = self.inner.wait();
         Box::pin(async move {
             tokio::select! {
-                res = inner_wait => {
-                    res
-                }
+                biased;
                 _ = token.cancelled() => {
                     Ok(())
+                }
+                res = inner_wait => {
+                    res
                 }
             }
         })
@@ -266,45 +267,36 @@ impl FsEventRegistry {
     }
 }
 
-/// Listens for shutdown signals.
+/// Cancels `stop` on the first signal that asks this process to stop.
 ///
-/// when `interactive` is true, ignore SIGINT/SIGQUIT which should be handled by interactive process. Exits only on SIGTERM.
-pub async fn wait_for_signal(interactive: bool) {
-    // SIGTERM always triggers shutdown
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+/// With `interactive`, only SIGTERM does. SIGINT and SIGQUIT are left to the
+/// child, which shares the terminal and receives them from the kernel.
+///
+/// A signal reaches only who listens at that moment. This listens from now
+/// on, and the token stays cancelled, so whoever was busy finds out
+/// afterwards.
+pub fn cancel_on_signal(stop: CancellationToken, interactive: bool) {
+    let listen = |kind| signal(kind).expect("failed to install a signal handler");
+    let mut sigterm = listen(SignalKind::terminate());
+    let mut sigint = listen(SignalKind::interrupt());
+    let mut sigquit = listen(SignalKind::quit());
 
-    if interactive {
-        // Ignore TTY signals.
-        // The child process shares the TTY and receives these signals directly from the kernel.
-        // We must stay alive to manage the child's lifecycle unless explicitly terminated.
-        let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-        let mut sigquit = signal(SignalKind::quit()).expect("failed to install SIGQUIT handler");
-
+    tokio::spawn(async move {
         loop {
-            tokio::select! {
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM, shutting down...");
-                    return;
-                }
-                _ = sigint.recv() => {
-                    debug!("Received SIGINT. Ignored in interactive mode.");
-                }
-                _ = sigquit.recv() => {
-                    debug!("Received SIGQUIT. Ignored in interactive mode.");
-                }
+            let (name, for_child) = tokio::select! {
+                _ = sigterm.recv() => ("SIGTERM", false),
+                _ = sigint.recv() => ("SIGINT", interactive),
+                _ = sigquit.recv() => ("SIGQUIT", interactive),
+            };
+            if for_child {
+                debug!("Received {name}. Ignored in interactive mode.");
+                continue;
             }
+            info!("Received {name}, shutting down...");
+            stop.cancel();
+            return;
         }
-    } else {
-        // Service Mode: Any termination signal signals a shutdown
-        let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-        let mut sigquit = signal(SignalKind::quit()).expect("failed to install SIGQUIT handler");
-
-        tokio::select! {
-            _ = sigterm.recv() => info!("Received SIGTERM, shutting down..."),
-            _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
-            _ = sigquit.recv() => info!("Received SIGQUIT, shutting down..."),
-        }
-    }
+    });
 }
 
 #[cfg(test)]

@@ -3,13 +3,16 @@ use crate::{
     binding::EnvSecret,
     env::{EnvManager, EnvPlan},
     error::LocketError,
-    events::{Changes, EventHandler, HandlerError, Watches},
+    events::{self, Changes, EventHandler, HandlerError, StoppableHandler, Watches},
     process::ProcessManager,
+    provider::{Interruptible, SecretsProvider},
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
 };
 use futures::future::BoxFuture;
+use std::sync::Arc;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
@@ -41,7 +44,9 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     let max_file_size = config.manager.max_file_size.get();
     let (plan, env) = plan(config.manager, config.env).await?;
 
-    let provider = config.provider.build().await?;
+    let stop = CancellationToken::new();
+    let provider = Interruptible::new(config.provider.build().await?, stop.clone());
+    let provider: Arc<dyn SecretsProvider> = Arc::new(provider);
 
     let env_manager = EnvManager::new(env, provider.clone()).with_limit(max_file_size);
 
@@ -56,7 +61,8 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
     files.inject_all().await?;
     process.start().await?;
 
-    let mut handler = ExecOrchestrator::new(process, files);
+    events::cancel_on_signal(stop.clone(), interactive);
+    let mut handler = StoppableHandler::new(ExecOrchestrator::new(process, files), stop);
 
     // Execution Mode Branch
     if config.watch {

@@ -245,7 +245,6 @@ mod tests {
     use super::*;
     use crate::events::{Changes, HandlerError, StoppableHandler, Watches};
     use async_trait::async_trait;
-    use futures::future::BoxFuture;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -265,10 +264,6 @@ mod tests {
 
         async fn handle(&mut self, _: &Changes) -> Result<(), HandlerError> {
             Ok(())
-        }
-
-        fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
-            Box::pin(std::future::pending())
         }
 
         fn retry_at(&self) -> Option<Instant> {

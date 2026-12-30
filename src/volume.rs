@@ -1,13 +1,13 @@
-use crate::events::wait_for_signal;
+use crate::events::cancel_on_signal;
 use crate::{error::LocketError, path::AbsolutePath};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 pub mod api;
 pub mod config;
@@ -58,7 +58,9 @@ impl VolumePlugin {
 
         info!(socket=?socket_path, "Docker Plugin listening");
 
-        serve(listener, service, wait_for_signal(false)).await;
+        let stop = CancellationToken::new();
+        cancel_on_signal(stop.clone(), false);
+        serve(listener, service, stop).await;
         Ok(())
     }
 
@@ -79,18 +81,13 @@ impl VolumePlugin {
     }
 }
 
-/// Answers calls until `exit` completes, then lets the running ones finish.
+/// Answers calls until `stop` is cancelled, then lets the running ones finish.
 ///
 /// The socket and every idle connection are closed first, so no call starts
 /// during that wait. Docker makes a call again when it cannot connect, but
 /// takes an error for the answer.
-async fn serve(
-    listener: UnixListener,
-    service: DockerPluginService,
-    exit: impl Future<Output = ()>,
-) {
+async fn serve(listener: UnixListener, service: DockerPluginService, stop: CancellationToken) {
     let connections = GracefulShutdown::new();
-    tokio::pin!(exit);
 
     loop {
         tokio::select! {
@@ -107,7 +104,7 @@ async fn serve(
                 }
                 Err(e) => error!("Socket accept error: {}", e),
             },
-            () = &mut exit => break,
+            () = stop.cancelled() => break,
         }
     }
     drop(listener);

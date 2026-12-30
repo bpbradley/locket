@@ -8,10 +8,11 @@
 use crate::{
     binding::EnvKey,
     env::{EnvError, EnvManager},
-    events::{Changes, EventHandler, HandlerError, Watches, wait_for_signal},
+    events::{Changes, EventHandler, HandlerError, Watches},
+    provider::ProviderError,
 };
 use async_trait::async_trait;
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture};
 use nix::sys::{
     signal::{self, Signal},
     termios::{SetArg, Termios, tcgetattr, tcsetattr},
@@ -479,6 +480,9 @@ impl EventHandler for ProcessManager {
                     debug!("Files changed but resolved environment is identical; skipping restart");
                 }
             }
+            Err(EnvError::Provider(ProviderError::Interrupted)) => {
+                debug!("stopped before the environment was reloaded");
+            }
             Err(e) => {
                 // Log but don't crash the watcher loop
                 error!("Failed to reload environment: {}", e);
@@ -487,33 +491,20 @@ impl EventHandler for ProcessManager {
         Ok(())
     }
 
+    /// Completes when the child exits.
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
-        let os_signal = wait_for_signal(self.interactive);
-
-        match &self.state {
-            ProcessState::Running { exit_rx, .. } => {
-                let mut rx = exit_rx.clone();
-                let child_exit = async move {
-                    let _ = rx.wait_for(|val| val.is_some()).await;
-                    *rx.borrow()
-                };
-
-                Box::pin(async move {
-                    tokio::select! {
-                        Some(status) = child_exit => {
-                            HandlerError::from_status(status)
-                        }
-                        _ = os_signal => {
-                            Ok(())
-                        }
-                    }
-                })
+        let ProcessState::Running { exit_rx, .. } = &self.state else {
+            return Box::pin(future::pending());
+        };
+        let mut rx = exit_rx.clone();
+        Box::pin(async move {
+            let _ = rx.wait_for(|val| val.is_some()).await;
+            let status = *rx.borrow();
+            match status {
+                Some(status) => HandlerError::from_status(status),
+                None => future::pending().await,
             }
-            ProcessState::Idle => Box::pin(async move {
-                os_signal.await;
-                Ok(())
-            }),
-        }
+        })
     }
 
     async fn cleanup(&mut self) {

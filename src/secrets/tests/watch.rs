@@ -1,12 +1,15 @@
 //! Batches of filesystem changes handled after startup.
 
 use super::*;
+use crate::events::StoppableHandler;
+use crate::provider::Interruptible;
 use crate::secrets::manager::RETRIES;
 use crate::testing::wait_for_content;
 use crate::watch::{FsWatcher, WatchError};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Runs the real watcher over `manager` for as long as `steps` takes. The
 /// watcher is polled first, so its watches are in place before the first
@@ -397,6 +400,34 @@ async fn a_source_published_unresolved_is_resolved_once_the_provider_answers() {
     manager.retry().await.unwrap();
     assert_eq!(fx.outputs(), tree([("key", "admin")]));
     assert_eq!(manager.retry_at(), None);
+}
+
+#[tokio::test]
+async fn a_refresh_that_waits_for_the_provider_can_be_stopped() {
+    let fx = Fixture::new();
+    let key = fx.template("key", "{{ test:user }}");
+    let (provider, stop) = (provider(), CancellationToken::new());
+    let config = fx
+        .config(&["@{root}/templates/key"])
+        .with_failure_policy(InjectFailurePolicy::Passthrough);
+    let interruptible = Interruptible::new(provider.clone(), stop.clone());
+    let mut manager = SecretFileManager::new(config, Arc::new(interruptible)).unwrap();
+    manager.inject_all().await.unwrap();
+
+    provider.set_silent(true);
+    let handler = StoppableHandler::new(manager, stop.clone());
+    let watcher = FsWatcher::new(Duration::from_millis(20), handler);
+    let stopping = async {
+        std::fs::write(&key, "{{ test:pass }}").unwrap();
+        provider.asked(2).await;
+        stop.cancel();
+    };
+    let ended = async { tokio::join!(watcher.run(), stopping).0 };
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+
+    assert!(ended.expect("the refresh ends").is_ok());
+    // The provider did not fail, so nothing is passed through unresolved.
+    assert_eq!(fx.outputs(), tree([("key", "admin")]));
 }
 
 #[tokio::test]

@@ -37,12 +37,14 @@ pub mod config;
 mod connect;
 #[cfg(feature = "infisical")]
 mod infisical;
+mod interruptible;
 pub mod managed;
 #[cfg(feature = "op")]
 mod op;
 mod references;
 mod types;
 
+pub(crate) use interruptible::Interruptible;
 use managed::{ManagedProvider, ProviderFactory};
 pub use references::{ReferenceParseError, ReferenceParser, SecretReference};
 pub use types::{AuthToken, ConcurrencyLimit, ServerUrl, ServerUrlError, TokenSource};
@@ -78,6 +80,10 @@ pub enum ProviderError {
     /// The caller gave up waiting
     #[error("the provider did not answer within {0:?}")]
     TimedOut(std::time::Duration),
+
+    /// The caller was told to stop waiting
+    #[error("stopped before the provider answered")]
+    Interrupted,
 
     /// Generic error
     #[error("{0}")]

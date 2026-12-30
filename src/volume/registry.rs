@@ -15,6 +15,7 @@ use crate::{
     error::LocketError,
     events::StoppableHandler,
     path::{AbsolutePath, CanonicalPath},
+    provider::Interruptible,
     secrets::{InjectionPlan, SecretError, SecretFileManager},
     watch::FsWatcher,
 };
@@ -283,13 +284,14 @@ impl VolumeRegistry {
             self.mounter.chown(mountpoint, *owner).await?;
         }
 
+        let token = CancellationToken::new();
         let provider = self.providers.provider(&spec.provider).await?;
-        let mut manager = SecretFileManager::from_plan(plan, provider);
+        let provider = Interruptible::new(provider, token.clone());
+        let mut manager = SecretFileManager::from_plan(plan, Arc::new(provider));
 
         manager.inject_all().await.map_err(LocketError::Secret)?;
 
         let watcher = spec.watch.then(|| {
-            let token = CancellationToken::new();
             let handler = StoppableHandler::new(manager, token.clone());
             let watcher = FsWatcher::new(WATCH_DEBOUNCE, handler);
 

@@ -14,13 +14,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Serves a fixed map of `test:` references, counts fetches and can
-/// simulate an outage.
+/// simulate an outage, or a server that never answers.
 #[derive(Debug, Default)]
 pub struct MockProvider {
     values: HashMap<String, SecretString>,
     fetch_calls: AtomicUsize,
     references_requested: AtomicUsize,
     outage: AtomicBool,
+    silent: AtomicBool,
 }
 
 impl MockProvider {
@@ -38,9 +39,19 @@ impl MockProvider {
         self.outage.store(outage, Ordering::SeqCst);
     }
 
+    pub fn set_silent(&self, silent: bool) {
+        self.silent.store(silent, Ordering::SeqCst);
+    }
+
     /// Number of `fetch_map` calls received, including failed ones.
     pub fn fetch_calls(&self) -> usize {
         self.fetch_calls.load(Ordering::SeqCst)
+    }
+
+    pub async fn asked(&self, calls: usize) {
+        while self.fetch_calls() < calls {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     pub fn references_requested(&self) -> usize {
@@ -65,6 +76,9 @@ impl SecretsProvider for MockProvider {
         self.references_requested
             .fetch_add(references.len(), Ordering::SeqCst);
 
+        if self.silent.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         if self.outage.load(Ordering::SeqCst) {
             return Err(ProviderError::Network("mock provider outage".into()));
         }

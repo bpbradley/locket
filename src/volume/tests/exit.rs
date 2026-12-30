@@ -28,7 +28,7 @@ async fn running_calls_finish_and_later_ones_find_nobody() {
     let socket = host.fx.root().join("plugin.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let stop = CancellationToken::new();
-    let server = tokio::spawn(serve(listener, service, stop.clone().cancelled_owned()));
+    let server = tokio::spawn(serve(listener, service, stop.clone()));
 
     let create =
         |name| serde_json::json!({ "Name": name, "Opts": { "secret.key": "{{ test:key }}" } });

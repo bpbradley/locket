@@ -409,6 +409,35 @@ async fn calls_still_running_can_be_waited_for() {
 }
 
 #[tokio::test]
+async fn a_volume_is_released_while_its_refresh_waits_for_the_provider() {
+    let host = Host::new();
+    let source = host.fx.write("key", "{{ test:key }}");
+    let registry = host.start().await;
+    let (app, id) = (name("app"), mount_id());
+    let options = host.options(&[("secret.key", "@{root}/key"), ("watch", "true")]);
+    registry.create(app.clone(), options).await.unwrap();
+    registry.mount(&app, &id).await.unwrap();
+
+    let provider = &host.providers.provider;
+    provider.set_silent(true);
+    // The watcher starts after the mount and may miss the first edit.
+    for _ in 0..5 {
+        std::fs::write(&source, "changed {{ test:key }}").unwrap();
+        let asked = tokio::time::timeout(Duration::from_secs(1), provider.asked(2));
+        if asked.await.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(provider.fetch_calls(), 2, "the refresh asks the provider");
+
+    tokio::time::timeout(Duration::from_secs(5), registry.unmount(&app, &id))
+        .await
+        .expect("the release does not wait for the provider")
+        .unwrap();
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+}
+
+#[tokio::test]
 async fn a_failed_save_undoes_only_what_the_request_added() {
     let host = Host::new();
     let registry = host.start().await;
