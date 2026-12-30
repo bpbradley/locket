@@ -1,8 +1,9 @@
 //! Pipe transport to a spawned `locket-op-bridge` child.
 //!
-//! Requests are written to the bridge's stdin behind a mutex. a reader
-//! task demuxes stdout responses back to callers by request id, so
-//! overlapping `fetch_map` calls can share the one pipe. The child is
+//! A writer task puts requests on the bridge's stdin one whole line at a
+//! time. A reader task demuxes stdout responses back to callers by
+//! request id, so overlapping `fetch_map` calls can share the one pipe.
+//! A caller may give up on a request at any point. The child is
 //! reaped by `kill_on_drop`, and the bridge itself exits on stdin EOF,
 //! so its lifetime can never exceed locket's.
 
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -48,12 +49,16 @@ impl Pending {
         self.0.lock().expect("lock poisoned")
     }
 
-    fn register(&self, id: u64) -> Result<oneshot::Receiver<Response>, ProviderError> {
-        let (tx, rx) = oneshot::channel();
+    fn register(&self, id: u64) -> Result<Waiter<'_>, ProviderError> {
+        let (tx, response) = oneshot::channel();
         match self.waiters().as_mut() {
             Some(waiters) => {
                 waiters.insert(id, tx);
-                Ok(rx)
+                Ok(Waiter {
+                    pending: self,
+                    id,
+                    response,
+                })
             }
             None => Err(Self::closed_error()),
         }
@@ -101,11 +106,27 @@ impl Pending {
     }
 }
 
+/// A registered request. However its caller stops waiting, the
+/// registration goes with it.
+struct Waiter<'a> {
+    pending: &'a Pending,
+    id: u64,
+    response: oneshot::Receiver<Response>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.pending.forget(self.id);
+    }
+}
+
 pub(super) struct BridgeTransport {
-    writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    /// Whole request lines for the writer task.
+    lines: mpsc::Sender<Vec<u8>>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
 }
 
 impl BridgeTransport {
@@ -114,12 +135,15 @@ impl BridgeTransport {
         writer: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         let pending = Pending::new();
+        let (lines, queued) = mpsc::channel(1);
         let reader = tokio::spawn(Self::demux(reader, Arc::clone(&pending)));
+        let writer = tokio::spawn(Self::mux(writer, queued, Arc::clone(&pending)));
         Self {
-            writer: Mutex::new(Box::new(writer)),
+            lines,
             pending,
             next_id: AtomicU64::new(1),
             reader,
+            writer,
         }
     }
 
@@ -208,30 +232,39 @@ impl BridgeTransport {
             .map_err(|e| ProviderError::Other(format!("failed to encode bridge request: {e}")))?;
         line.push(b'\n');
 
-        let rx = self.pending.register(id)?;
-
-        let written = {
-            let mut writer = self.writer.lock().await;
-            match writer.write_all(&line).await {
-                Ok(()) => writer.flush().await,
-                Err(e) => Err(e),
-            }
-        };
-        if let Err(e) = written {
-            self.pending.forget(id);
-            return Err(ProviderError::Io(e));
+        let mut waiter = self.pending.register(id)?;
+        if self.lines.send(line).await.is_err() {
+            return Err(Pending::closed_error());
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout(timeout, &mut waiter.response).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(Pending::closed_error()),
-            Err(_) => {
-                self.pending.forget(id);
-                Err(ProviderError::Other(format!(
-                    "op bridge did not respond within {timeout:?}"
-                )))
+            Err(_) => Err(ProviderError::Other(format!(
+                "op bridge did not respond within {timeout:?}"
+            ))),
+        }
+    }
+
+    /// Put each request on the pipe whole. A caller gives
+    /// a finished line and nothing else, so one that gives up never
+    /// leaves the start of a line for the next request to continue.
+    async fn mux(
+        mut writer: impl AsyncWrite + Unpin,
+        mut lines: mpsc::Receiver<Vec<u8>>,
+        pending: Arc<Pending>,
+    ) {
+        while let Some(line) = lines.recv().await {
+            let written = match writer.write_all(&line).await {
+                Ok(()) => writer.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                tracing::error!(target: "locket::op_bridge", "bridge pipe write failed: {e}");
+                break;
             }
         }
+        pending.close();
     }
 
     /// Reader task: routes each response line to its waiter. Any
@@ -282,8 +315,9 @@ impl BridgeTransport {
 impl Drop for BridgeTransport {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
     }
-}
+ }
 
 #[cfg(test)]
 mod tests {
@@ -294,7 +328,12 @@ mod tests {
     type BridgeEnd = tokio::io::DuplexStream;
 
     fn pair() -> (BridgeTransport, ReadHalf<BridgeEnd>, WriteHalf<BridgeEnd>) {
-        let (locket_end, bridge_end) = tokio::io::duplex(64 * 1024);
+        pair_holding(64 * 1024)
+    }
+
+    /// A pair whose pipe holds `room` bytes that the bridge has not read.
+    fn pair_holding(room: usize) -> (BridgeTransport, ReadHalf<BridgeEnd>, WriteHalf<BridgeEnd>) {
+        let (locket_end, bridge_end) = tokio::io::duplex(room);
         let (l_read, l_write) = tokio::io::split(locket_end);
         let (b_read, b_write) = tokio::io::split(bridge_end);
         (BridgeTransport::new(l_read, l_write), b_read, b_write)
@@ -526,5 +565,34 @@ mod tests {
             transport.pending.is_drained(),
             "timed out request must not leak a pending entry"
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_on_half_written_leaves_the_pipe_whole() {
+        let (transport, b_read, mut b_write) = pair_holding(8);
+
+        // The bridge is not reading, so the request does not fit the pipe.
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(20),
+            transport.resolve(&["op://v/a/f"]),
+        );
+        assert!(abandoned.await.is_err());
+        assert!(transport.pending.is_drained());
+
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(b_read).lines();
+            let abandoned = read_request(&mut lines).await;
+            assert_eq!(abandoned["refs"][0], "op://v/a/f");
+            let next = read_request(&mut lines).await;
+            let id = next["id"].as_u64().unwrap();
+            respond(
+                &mut b_write,
+                &format!(r#"{{"type":"resolve-ok","id":{id},"results":{{}}}}"#),
+            )
+            .await;
+        });
+
+        let results = transport.resolve(&["op://v/b/f"]).await.unwrap();
+        assert!(results.is_empty());
     }
 }
