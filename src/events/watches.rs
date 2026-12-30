@@ -2,7 +2,6 @@
 
 use crate::path::{AbsolutePath, CanonicalPath};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// How far below a watched path changes are reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,7 +18,6 @@ pub enum Depth {
 pub struct Watches {
     dirs: BTreeMap<AbsolutePath, Depth>,
     files: BTreeSet<AbsolutePath>,
-    members: BTreeSet<AbsolutePath>,
 }
 
 impl Watches {
@@ -41,19 +39,11 @@ impl Watches {
         self.files.insert(file.into());
     }
 
-    /// Reports a write to `file`, found beneath a watched tree, that is
-    /// made through another name for it. The tree reports everything else
-    /// about the file, so going without this watch costs only that.
-    pub fn member(&mut self, file: impl AsRef<Path>) {
-        self.members.insert(AbsolutePath::new(file));
-    }
-
     pub fn merge(&mut self, other: Watches) {
         for (dir, depth) in other.dirs {
             self.dir(dir, depth);
         }
         self.files.extend(other.files);
-        self.members.extend(other.members);
     }
 
     fn dir(&mut self, dir: AbsolutePath, depth: Depth) {
@@ -73,12 +63,6 @@ impl Watches {
     /// The files to register on their own, each of which has to be there.
     pub fn files(&self) -> impl Iterator<Item = &AbsolutePath> {
         self.files.iter()
-    }
-
-    /// The files of trees to register on their own, where the monitor
-    /// allows it. A file that [`Watches::files`] names is left out.
-    pub fn members(&self) -> impl Iterator<Item = &AbsolutePath> {
-        self.members.difference(&self.files)
     }
 
     fn covered(&self, dir: &AbsolutePath) -> bool {
@@ -107,8 +91,6 @@ mod tests {
         watches.tree(dir("tpl"));
         file("tpl/sub/deeper/file");
         watches.tree(dir("tpl/sub/deeper"));
-        watches.member(path("tpl/sub/pinned"));
-        watches.member(path("tpl/found"));
 
         let mut other = Watches::default();
         other.file(file("conf/one"));
@@ -132,7 +114,5 @@ mod tests {
             files,
             ["app/app.env", "app/other.env", "conf/one", "tpl/sub/pinned"].map(path)
         );
-        let members: Vec<_> = watches.members().cloned().collect();
-        assert_eq!(members, [path("tpl/found")]);
     }
 }

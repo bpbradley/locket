@@ -168,7 +168,10 @@ async fn a_tree_that_was_a_file_for_a_while_is_picked_up_again() {
 
     fs::remove_dir_all(watched.path("app")).unwrap();
     watched.fx.write("app", "");
+    fs::hard_link(watched.path("app"), watched.path("alias")).unwrap();
     watched.settle().await;
+    watched.fx.write("alias", "not a file of the tree");
+    assert_eq!(watched.settle().await, BTreeSet::new());
     fs::remove_file(watched.path("app")).unwrap();
     watched.settle().await;
     fs::create_dir(watched.path("app")).unwrap();
@@ -276,15 +279,17 @@ async fn registering_a_tree_of_many_directories_loses_no_reports() {
 }
 
 #[tokio::test]
-async fn a_directory_above_a_source_that_cannot_be_watched_does_not_stop_the_start() {
+async fn a_directory_above_or_a_file_that_cannot_be_watched_does_not_stop_the_start() {
     if nix::unistd::Uid::effective().is_root() {
         return;
     }
     let fx = Fixture::new();
     fx.write("closed/app/file", "");
+    let hidden = fx.write("closed/app/hidden", "");
     let closed = fx.root().join("closed");
     let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
 
+    fs::set_permissions(hidden, fs::Permissions::from_mode(0o000)).unwrap();
     mode(0o311);
     let mut watched = Watched::new(fx, &["closed/app"], &[]);
     let heard = watched.hears("closed/app/file").await;

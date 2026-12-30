@@ -239,12 +239,6 @@ impl EventHandler for SecretFileManager {
                 Route::Inline { .. } => {}
             }
         }
-        // A file mounted into a directory source on its own is there from
-        // the start. One that appears later is an entry like any other,
-        // which the tree reports.
-        for file in self.registry.observed() {
-            watches.member(file);
-        }
         watches
     }
 

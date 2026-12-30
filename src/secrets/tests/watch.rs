@@ -111,27 +111,31 @@ async fn a_directory_put_in_the_place_of_a_file_in_a_tree_is_followed() {
 }
 
 #[tokio::test]
-async fn a_file_found_in_a_directory_source_is_watched_itself_where_it_can_be() {
+async fn every_file_of_a_directory_source_is_watched_itself() {
     let fx = Fixture::new();
-    let key = fx.template("app/key", "{{ test:user }}");
-    let gone = fx.template("app/gone", "gone");
+    fx.template("app/key", "{{ test:user }}");
     let mut manager =
         SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
     manager.inject_all().await.unwrap();
 
-    // A file that cannot be watched does not keep the others from it.
-    std::fs::remove_file(&gone).unwrap();
-
-    let output = fx.out().join("key");
     watched(manager, async {
+        let later = fx.template("app/sub/later", "{{ test:user }}");
+        wait_for_content(&fx.out().join("sub/later"), Some("admin")).await;
+
         // Written through another name for the same file, as when a
         // container is given a single file as a bind mount inside a
         // mounted directory. The watch on the directory does not report
         // this.
-        let alias = fx.root().join("alias");
-        std::fs::hard_link(&key, &alias).unwrap();
-        std::fs::write(&alias, "{{ test:pass }}").unwrap();
-        wait_for_content(&output, Some("hunter2")).await;
+        for (file, output) in [
+            (later, "sub/later"),
+            (fx.root().join("templates/app/key"), "key"),
+        ] {
+            let alias = fx.root().join("alias");
+            std::fs::hard_link(&file, &alias).unwrap();
+            std::fs::write(&alias, "{{ test:pass }}").unwrap();
+            wait_for_content(&fx.out().join(output), Some("hunter2")).await;
+            std::fs::remove_file(&alias).unwrap();
+        }
     })
     .await;
 }

@@ -11,6 +11,7 @@ use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+use walkdir::WalkDir;
 
 /// Whether a watch stays with the file or directory it was put on, wherever
 /// that moves, as with inotify. Every other monitor watches the path.
@@ -25,8 +26,6 @@ enum Role {
     Above,
     Directory(Depth),
     File,
-    /// A file of a tree. The tree reports most of what happens to it.
-    Member,
 }
 
 impl Role {
@@ -42,14 +41,14 @@ impl Role {
         std::fs::canonicalize(path).is_ok_and(|found| found == path)
             && match self {
                 Self::Above | Self::Directory(_) => path.is_dir(),
-                Self::File | Self::Member => path.is_file(),
+                Self::File => path.is_file(),
             }
     }
 
     fn mode(self) -> RecursiveMode {
         match self {
             Self::Directory(Depth::Recursive) => RecursiveMode::Recursive,
-            Self::Above | Self::Directory(Depth::Shallow) | Self::File | Self::Member => {
+            Self::Above | Self::Directory(Depth::Shallow) | Self::File => {
                 RecursiveMode::NonRecursive
             }
         }
@@ -71,8 +70,7 @@ impl Scope {
             .directories()
             .map(|(dir, depth)| (dir, Role::Directory(depth)));
         let files = watches.files().map(|file| (file, Role::File));
-        let members = watches.members().map(|file| (file, Role::Member));
-        for (path, role) in directories.chain(files).chain(members) {
+        for (path, role) in directories.chain(files) {
             roles.insert(path.clone(), role);
         }
         Self(roles)
@@ -90,14 +88,23 @@ impl Scope {
             .map(|(path, role)| (path, *role))
     }
 
+    fn trees(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.iter()
+            .filter(|(_, role)| *role == Role::Directory(Depth::Recursive))
+            .map(|(path, _)| path)
+    }
+
+    /// Whether `path` lies beneath a tree.
+    fn is_in_tree(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .any(|above| self.0.get(above) == Some(&Role::Directory(Depth::Recursive)))
+    }
+
     /// Whether anything that is watched can change with `path`. A watched
     /// directory also reports entries nobody asked about.
     fn concerns(&self, path: &Path) -> bool {
-        self.0.contains_key(path)
-            || path
-                .ancestors()
-                .skip(1)
-                .any(|above| self.0.get(above) == Some(&Role::Directory(Depth::Recursive)))
+        self.0.contains_key(path) || self.is_in_tree(path)
     }
 }
 
@@ -109,7 +116,7 @@ pub(super) struct Monitor {
 
 impl Monitor {
     /// Starts watching. A source that is not there or cannot be watched is
-    /// an error. A directory above one, or a member, is not.
+    /// an error. A directory above one, or a file of a tree, is not.
     pub(super) fn new(watches: &Watches) -> Result<Self, WatchError> {
         let scope = Arc::new(Scope::new(watches));
         let (watcher, reports) = connect(&scope)?;
@@ -124,26 +131,28 @@ impl Monitor {
 
     fn start(&mut self) -> Result<(), WatchError> {
         let scope = Arc::clone(&self.scope);
-        let (mut above, mut members) = (Vec::new(), Vec::new());
+        let mut above = Vec::new();
         for (path, role) in scope.iter() {
-            let refused = match role {
-                Role::Above => &mut above,
-                Role::Member => &mut members,
-                Role::Directory(_) | Role::File => {
-                    if !path.exists() {
-                        return Err(WatchError::SourceMissing(path.to_path_buf()));
-                    }
-                    self.watch(path, role)?;
-                    info!(?path, ?role, "watching for changes");
-                    continue;
-                }
-            };
-            refused.extend(self.watch(path, role).err());
+            if role == Role::Above {
+                above.extend(self.watch(path, role).err());
+                continue;
+            }
+            if !path.exists() {
+                return Err(WatchError::SourceMissing(path.to_path_buf()));
+            }
+            self.watch(path, role)?;
+            info!(?path, ?role, "watching for changes");
         }
-
         if let Some(error) = self.reports.failure() {
             return Err(error.into());
         }
+        // Last, since every directory matters more when the number of
+        // watches is limited.
+        let files: Vec<_> = scope
+            .trees()
+            .flat_map(|tree| self.watch_files(tree))
+            .collect();
+
         if let Some(error) = above.first() {
             warn!(
                 directories = above.len(),
@@ -151,9 +160,9 @@ impl Monitor {
                 "could not watch every directory above the sources; a source goes unwatched once one of these moves or is replaced"
             );
         }
-        if let Some(error) = members.first() {
+        if let Some(error) = files.first() {
             warn!(
-                files = members.len(),
+                files = files.len(),
                 %error,
                 "could not watch every file of a directory source on its own; a write made through another name for such a file, like a single file mounted into a container, goes unseen"
             );
@@ -181,11 +190,20 @@ impl Monitor {
             for (path, role) in scope.iter() {
                 self.watch_again(path, role);
             }
+            for tree in scope.trees() {
+                self.watch_files_again(tree);
+            }
             return;
         }
         for touched in changes.touched() {
             for (path, role) in scope.within(touched) {
                 self.watch_again(path, role);
+                if role == Role::Directory(Depth::Recursive) {
+                    self.watch_files_again(path);
+                }
+            }
+            if scope.is_in_tree(touched) {
+                self.watch_files_again(touched);
             }
         }
     }
@@ -216,15 +234,40 @@ impl Monitor {
             (Err(error), Role::Directory(_)) => {
                 warn!(?path, %error, "could not watch a directory again");
             }
-            (Err(error), Role::Above | Role::File | Role::Member) => {
+            (Err(error), Role::Above | Role::File) => {
                 debug!(?path, %error, "could not watch a path again");
             }
         }
     }
 
+    fn watch_files_again(&mut self, top: &Path) {
+        let refused = self.watch_files(top);
+        if let Some(error) = refused.first() {
+            debug!(?top, files = refused.len(), %error, "could not watch files on their own");
+        }
+    }
+
+    /// Watches every file of a tree that is at or beneath `top` on its own.
+    /// The tree does not report a write made through another name for a
+    /// file, such as a single file mounted into a container. Returns why
+    /// files were refused.
+    fn watch_files(&mut self, top: &Path) -> Vec<notify::Error> {
+        if !Role::File.is_watched() {
+            return Vec::new();
+        }
+        let scope = Arc::clone(&self.scope);
+        WalkDir::new(top)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file() && scope.is_in_tree(entry.path()))
+            .filter_map(|file| self.watch(file.path(), Role::File).err())
+            .collect()
+    }
+
     /// Watches `path` as long as something fitting is there. When there is
     /// not, the directory above reports what comes.
-    fn watch(&mut self, path: &AbsolutePath, role: Role) -> notify::Result<()> {
+    fn watch(&mut self, path: &Path, role: Role) -> notify::Result<()> {
         if !role.is_watched() {
             return Ok(());
         }
