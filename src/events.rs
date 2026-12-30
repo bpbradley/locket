@@ -9,8 +9,6 @@
 //! event consumers (like a process manager or template renderer).
 
 use crate::path::AbsolutePath;
-#[cfg(any(feature = "exec", feature = "compose"))]
-use crate::{env::EnvError, process::ProcessError};
 use crate::{provider::ProviderError, secrets::SecretError};
 use async_trait::async_trait;
 use futures::future::{self, BoxFuture};
@@ -33,19 +31,11 @@ pub use watches::{Depth, Watches};
 /// event loop can reason about to decide whether to continue, retry, or abort.
 #[derive(Debug, Error)]
 pub enum HandlerError {
-    #[cfg(any(feature = "exec", feature = "compose"))]
-    #[error(transparent)]
-    Env(#[from] EnvError),
-
     #[error(transparent)]
     Secret(#[from] SecretError),
 
     #[error(transparent)]
     Provider(#[from] ProviderError),
-
-    #[cfg(any(feature = "exec", feature = "compose"))]
-    #[error(transparent)]
-    Process(#[from] ProcessError),
 
     #[error("Process I/O error")]
     Io(#[from] std::io::Error),

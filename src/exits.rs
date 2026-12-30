@@ -123,10 +123,6 @@ impl LocketExitCode {
             }
             HandlerError::Signaled => 128 + 15,
             HandlerError::Interrupted => sysexits::ExitCode::Ok.into(),
-            #[cfg(any(feature = "exec", feature = "compose"))]
-            HandlerError::Process(e) => Self::process_exit_code(e),
-            #[cfg(any(feature = "exec", feature = "compose"))]
-            HandlerError::Env(_) => sysexits::ExitCode::Config.into(),
         }
     }
 
