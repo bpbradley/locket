@@ -1,7 +1,7 @@
 //! Batches of filesystem changes handled after startup.
 
 use super::*;
-use crate::secrets::manager::REMOVAL_RETRIES;
+use crate::secrets::manager::RETRIES;
 use crate::testing::wait_for_content;
 use crate::watch::{FsWatcher, WatchError};
 use std::fs::Permissions;
@@ -311,7 +311,7 @@ async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source
         manager.retry().await.unwrap();
         attempts += 1;
     }
-    assert_eq!(attempts, REMOVAL_RETRIES.len());
+    assert_eq!(attempts, RETRIES.len());
     clear();
     assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
 
@@ -321,6 +321,81 @@ async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source
     manager.handle(&touched([&second])).await.unwrap();
     manager.retry().await.unwrap();
     assert_eq!(fx.outputs(), tree([("app/second", "returned")]));
+    assert_eq!(manager.retry_at(), None);
+}
+
+#[tokio::test]
+async fn a_write_that_fails_is_tried_again_a_few_times_then_waits_for_its_source_to_change() {
+    let fx = Fixture::new();
+    let key = fx.template("app/key", "{{ test:user }}");
+    let provider = provider();
+    let mut manager = SecretFileManager::new(
+        fx.config(&["app/=@{root}/templates/app/"]),
+        provider.clone(),
+    )
+    .unwrap();
+    manager.inject_all().await.unwrap();
+
+    // A failure that passes. The next attempt needs no event.
+    provider.set_outage(true);
+    std::fs::write(&key, "{{ test:pass }}").unwrap();
+    manager.handle(&touched([&key])).await.unwrap();
+    assert_eq!(fx.outputs(), tree([("app/key", "admin")]));
+    assert!(manager.retry_at().is_some());
+
+    // A batch about another source is no further attempt.
+    let asked = provider.fetch_calls();
+    let other = fx.template("app/other", "plain");
+    manager.handle(&touched([&other])).await.unwrap();
+    assert_eq!(provider.fetch_calls(), asked);
+
+    provider.set_outage(false);
+    manager.retry().await.unwrap();
+    assert_eq!(
+        fx.outputs(),
+        tree([("app/key", "hunter2"), ("app/other", "plain")])
+    );
+    assert_eq!(manager.retry_at(), None);
+
+    // A failure that stays. The attempts run out.
+    provider.set_outage(true);
+    std::fs::write(&key, "{{ test:user }}").unwrap();
+    manager.handle(&touched([&key])).await.unwrap();
+    let mut attempts = 0;
+    while manager.retry_at().is_some() {
+        manager.retry().await.unwrap();
+        attempts += 1;
+    }
+    assert_eq!(attempts, RETRIES.len());
+    assert_eq!(fx.outputs()["app/key"], "hunter2");
+
+    // The changed source fails as well, which is a failure of its own.
+    std::fs::write(&key, "again {{ test:user }}").unwrap();
+    manager.handle(&touched([&key])).await.unwrap();
+    assert!(manager.retry_at().is_some());
+    provider.set_outage(false);
+    manager.retry().await.unwrap();
+    assert_eq!(fx.outputs()["app/key"], "again admin");
+}
+
+#[tokio::test]
+async fn a_source_published_unresolved_is_resolved_once_the_provider_answers() {
+    let fx = Fixture::new();
+    fx.template("key", "{{ test:user }}");
+    let provider = provider();
+    let config = fx
+        .config(&["@{root}/templates/key"])
+        .with_failure_policy(InjectFailurePolicy::Passthrough);
+    let mut manager = SecretFileManager::new(config, provider.clone()).unwrap();
+
+    provider.set_outage(true);
+    manager.inject_all().await.unwrap();
+    assert_eq!(fx.outputs(), tree([("key", "{{ test:user }}")]));
+    assert!(manager.retry_at().is_some());
+
+    provider.set_outage(false);
+    manager.retry().await.unwrap();
+    assert_eq!(fx.outputs(), tree([("key", "admin")]));
     assert_eq!(manager.retry_at(), None);
 }
 

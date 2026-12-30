@@ -97,17 +97,19 @@ fn sources(routes: &RouteTable) -> Vec<AbsolutePath> {
         .collect()
 }
 
-/// How long to wait before each further attempt at a removal that failed.
-/// Once they are used up, the file stays until one of the sources changes.
-pub(super) const REMOVAL_RETRIES: [Duration; 4] = [
+/// How long to wait before each further attempt at what failed: a removal,
+/// or a write. Once they are used up, the output stays as it is until one
+/// of the sources changes.
+pub(super) const RETRIES: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(10),
     Duration::from_secs(60),
     Duration::from_secs(600),
 ];
 
-/// Spaces out the further attempts at removals that failed. They run on a
-/// timer, because nothing may happen on disk to prompt another look.
+/// Spaces out the further attempts at removals and writes that failed.
+/// They run on a timer, because nothing may happen on disk to prompt
+/// another look: a provider that failed to answer changes no source.
 #[derive(Debug, Default)]
 struct Backoff {
     /// The files the attempts are for.
@@ -117,9 +119,10 @@ struct Backoff {
 }
 
 impl Backoff {
-    /// Takes the files that are still in the way. One that was not among
-    /// them before starts the attempts over, so every failed removal gets
-    /// all of them. Otherwise an attempt that is already scheduled is kept.
+    /// Takes the files that are still not as they should be. One that was
+    /// not among them before starts the attempts over, so every failure
+    /// gets all of them. Otherwise an attempt that is already scheduled is
+    /// kept.
     fn follow(&mut self, stuck: BTreeSet<AbsolutePath>) {
         if stuck.is_empty() {
             *self = Self::default();
@@ -131,10 +134,14 @@ impl Backoff {
         }
         self.stuck = stuck;
         if self.due.is_none() {
-            self.due = REMOVAL_RETRIES
-                .get(self.spent)
-                .map(|delay| Instant::now() + *delay);
+            self.due = RETRIES.get(self.spent).map(|delay| Instant::now() + *delay);
         }
+    }
+
+    /// Drops every file that is not among `waiting`. One whose source has
+    /// changed since is no longer, so if it fails again it counts as new.
+    fn retain(&mut self, waiting: &BTreeSet<AbsolutePath>) {
+        self.stuck.retain(|path| waiting.contains(path));
     }
 
     fn spend(&mut self) {
@@ -143,7 +150,7 @@ impl Backoff {
     }
 
     fn exhausted(&self) -> bool {
-        self.due.is_none() && self.spent >= REMOVAL_RETRIES.len()
+        self.due.is_none() && self.spent >= RETRIES.len()
     }
 }
 
@@ -208,8 +215,14 @@ impl SecretFileManager {
             self.registry.record(outcome);
         }
 
-        self.backoff.follow(self.registry.leftovers().collect());
+        self.backoff.follow(self.stuck());
         report.failure.map_or(Ok(()), Err)
+    }
+
+    /// The files that wait for a further attempt.
+    fn stuck(&self) -> BTreeSet<AbsolutePath> {
+        let unsettled = self.registry.unsettled();
+        self.registry.leftovers().chain(unsettled).collect()
     }
 }
 
@@ -277,6 +290,7 @@ impl EventHandler for SecretFileManager {
             }
             self.registry.observe(survey);
         }
+        self.backoff.retain(&self.stuck());
 
         // Failures are logged as they happen. None of them ends the watch.
         let _ = self.reconcile(OnFailure::Continue).await;
@@ -289,14 +303,23 @@ impl EventHandler for SecretFileManager {
 
     async fn retry(&mut self) -> Result<(), HandlerError> {
         self.backoff.spend();
+        self.registry.retry();
         let _ = self.reconcile(OnFailure::Continue).await;
 
         if self.backoff.exhausted() {
+            let attempts = RETRIES.len();
             for path in self.registry.leftovers() {
                 error!(
                     ?path,
-                    attempts = REMOVAL_RETRIES.len(),
+                    attempts,
                     "could not remove an output; it stays until one of the sources changes"
+                );
+            }
+            for path in self.registry.unsettled() {
+                error!(
+                    ?path,
+                    attempts,
+                    "could not bring an output up to date; it stays as it is until its source changes"
                 );
             }
         }

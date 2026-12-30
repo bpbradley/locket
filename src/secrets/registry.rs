@@ -18,14 +18,25 @@ pub(super) enum Published {
     Passthrough,
 }
 
+/// What is still to be done about a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    Nothing,
+    /// A write, by the next plan.
+    Write,
+    /// The last write failed, or published its source unresolved. It is
+    /// written again when its source changes or a further attempt is made,
+    /// and not by every plan in between.
+    Retry,
+}
+
 #[derive(Debug)]
 struct Owner {
     placement: Placement,
     /// The last confirmed write. Older than the source if a later write
     /// failed.
     published: Option<Published>,
-    /// Whether the destination has to be written again.
-    due: bool,
+    owed: Owed,
 }
 
 #[derive(Debug, Default)]
@@ -197,7 +208,7 @@ impl Registry {
                     .and_then(|output| output.owner.as_mut())
                     .filter(|owner| owner.placement == placement);
                 if let Some(owner) = owner {
-                    owner.due = true;
+                    owner.owed = Owed::Write;
                 }
             }
             self.observed.insert(file.clone());
@@ -221,12 +232,36 @@ impl Registry {
             .map(|leftover| leftover.dest.path())
     }
 
+    /// The destinations whose last write failed, or published its source
+    /// unresolved.
+    pub(super) fn unsettled(&self) -> impl Iterator<Item = AbsolutePath> + '_ {
+        self.owners()
+            .filter(|owner| owner.owed == Owed::Retry)
+            .map(|owner| owner.placement.dest.path())
+    }
+
     /// Marks every owned destination to be written again.
     pub(super) fn renew(&mut self) {
+        self.owners_mut().for_each(|owner| owner.owed = Owed::Write);
+    }
+
+    /// Marks every unsettled destination to be written again.
+    pub(super) fn retry(&mut self) {
+        self.owners_mut()
+            .filter(|owner| owner.owed == Owed::Retry)
+            .for_each(|owner| owner.owed = Owed::Write);
+    }
+
+    fn owners(&self) -> impl Iterator<Item = &Owner> {
+        self.outputs
+            .values()
+            .filter_map(|output| output.owner.as_ref())
+    }
+
+    fn owners_mut(&mut self) -> impl Iterator<Item = &mut Owner> {
         self.outputs
             .values_mut()
             .filter_map(|output| output.owner.as_mut())
-            .for_each(|owner| owner.due = true);
     }
 
     /// Settles who owns what and returns the operations that follow.
@@ -240,7 +275,7 @@ impl Registry {
             output.or_default().owner = Some(Owner {
                 placement,
                 published: None,
-                due: true,
+                owed: Owed::Write,
             });
         }
         self.outputs
@@ -277,11 +312,14 @@ impl Registry {
         match (outcome.done, owner) {
             (Done::Published(how), Some(owner)) => {
                 owner.published = Some(how);
-                owner.due = false;
+                owner.owed = match how {
+                    Published::Materialized => Owed::Nothing,
+                    Published::Passthrough => Owed::Retry,
+                };
                 // The write replaced whatever was there.
                 output.leftover = None;
             }
-            (Done::Failed, Some(owner)) => owner.due = false,
+            (Done::Failed, Some(owner)) => owner.owed = Owed::Retry,
             (Done::Removed, _) => {
                 output.leftover.take_if(|leftover| leftover.claim == *claim);
                 if output.owner.is_none() && output.leftover.is_none() {
@@ -415,7 +453,8 @@ impl Registry {
 
         let mut by_input: BTreeMap<Input, Vec<Materialization>> = BTreeMap::new();
         for (place, output) in &self.outputs {
-            let Some(owner) = output.owner.as_ref().filter(|owner| owner.due) else {
+            let due = |owner: &&Owner| owner.owed == Owed::Write;
+            let Some(owner) = output.owner.as_ref().filter(due) else {
                 continue;
             };
             let after = leftovers
