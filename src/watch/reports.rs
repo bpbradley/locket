@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 /// How many reports wait for the loop before further ones count as lost.
-pub(super) const QUEUE: usize = 1024;
+pub(super) const ROOM: usize = 1024;
 
 /// What the monitor is asked to report. Opens and reads are not included.
 pub(super) const REPORTED: EventKindMask = EventKindMask::CREATE
@@ -20,37 +20,57 @@ pub(super) const REPORTED: EventKindMask = EventKindMask::CREATE
     .union(EventKindMask::MODIFY_DATA)
     .union(EventKindMask::ACCESS_CLOSE);
 
+/// Shared state on lost and failed reports. This is kept beside
+/// the queue, so it gets through when the queue is full.
+#[derive(Default)]
+struct Gaps {
+    lost: AtomicBool,
+    failure: Mutex<Option<notify::Error>>,
+}
+
+impl Gaps {
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+    }
+
+    fn take_lost(&self) -> bool {
+        self.lost.swap(false, Ordering::SeqCst)
+    }
+
+    fn mark_failed(&self, error: notify::Error) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    fn take_failure(&self) -> Option<notify::Error> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// Where the monitor's thread leaves its reports. That thread also answers
 /// every request to watch a path, so it must never wait for room here. A
 /// report that does not fit is dropped and remembered as lost.
 pub(super) struct Inbox {
     queue: mpsc::Sender<FsEvent>,
-    lost: Arc<AtomicBool>,
-    failure: Arc<Mutex<Option<notify::Error>>>,
+    gaps: Arc<Gaps>,
 }
 
 /// The loop's end of an [`Inbox`].
 pub(super) struct Reports {
     queue: mpsc::Receiver<FsEvent>,
-    lost: Arc<AtomicBool>,
-    failure: Arc<Mutex<Option<notify::Error>>>,
+    gaps: Arc<Gaps>,
 }
 
-pub(super) fn queue(room: usize) -> (Inbox, Reports) {
+pub(super) fn channel(room: usize) -> (Inbox, Reports) {
     let (tx, rx) = mpsc::channel(room);
-    let lost = Arc::new(AtomicBool::new(false));
-    let failure = Arc::new(Mutex::new(None));
+    let gaps = Arc::new(Gaps::default());
     let inbox = Inbox {
         queue: tx,
-        lost: lost.clone(),
-        failure: failure.clone(),
+        gaps: Arc::clone(&gaps),
     };
-    let reports = Reports {
-        queue: rx,
-        lost,
-        failure,
-    };
-    (inbox, reports)
+    (inbox, Reports { queue: rx, gaps })
 }
 
 impl Inbox {
@@ -66,7 +86,7 @@ impl Inbox {
             }
             Err(error) => {
                 warn!(%error, "the filesystem monitor could not watch everything");
-                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                self.gaps.mark_failed(error);
             }
         }
     }
@@ -76,7 +96,7 @@ impl Inbox {
     /// unseen until the next report. Whatever the queue holds once the mark
     /// is set wakes the loop, which then finds the mark.
     fn lose(&self) {
-        self.lost.store(true, Ordering::SeqCst);
+        self.gaps.mark_lost();
         let _ = self.queue.try_send(FsEvent::Overflow);
     }
 }
@@ -85,7 +105,7 @@ impl Reports {
     /// The next report, or `None` once the monitor is gone. Reports that
     /// were dropped come out as one [`FsEvent::Overflow`].
     pub(super) async fn next(&mut self) -> Option<FsEvent> {
-        if self.lost.swap(false, Ordering::SeqCst) {
+        if self.gaps.take_lost() {
             return Some(FsEvent::Overflow);
         }
         self.queue.recv().await
@@ -94,10 +114,7 @@ impl Reports {
     /// What the monitor could not do beneath a directory it was asked to
     /// watch. It has said so by the time the request is answered.
     pub(super) fn failure(&self) -> Option<notify::Error> {
-        self.failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.gaps.take_failure()
     }
 }
 
@@ -144,7 +161,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_report_that_finds_no_room_is_dropped_and_counted_as_lost() {
-        let (inbox, mut reports) = queue(1);
+        let (inbox, mut reports) = channel(1);
         let created = |path| Ok(report(EventKind::Create(CreateKind::File), &[path]));
         let opened = Ok(report(EventKind::Access(AccessKind::Any), &["/a"]));
 
@@ -161,7 +178,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mark_left_while_the_loop_waits_wakes_it() {
-        let (inbox, mut reports) = queue(1);
+        let (inbox, mut reports) = channel(1);
         let waiting = tokio::spawn(async move { reports.next().await });
         tokio::task::yield_now().await;
 

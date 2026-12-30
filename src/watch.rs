@@ -13,7 +13,7 @@ mod reports;
 use crate::events::{EventHandler, FsEventRegistry};
 use notify::{Config, RecommendedWatcher, Watcher};
 use registered::Registered;
-use reports::{QUEUE, REPORTED, Reports, queue};
+use reports::{REPORTED, ROOM, Reports, channel};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
@@ -76,7 +76,7 @@ impl<H: EventHandler> FsWatcher<H> {
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
-        let (inbox, mut reports) = queue(QUEUE);
+        let (inbox, mut reports) = channel(ROOM);
         // A directory reached through a link would be reported under the
         // link's name, and nothing beneath a tree is read through a link.
         let config = Config::default()
