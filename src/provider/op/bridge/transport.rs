@@ -121,8 +121,9 @@ impl Drop for Waiter<'_> {
 }
 
 pub(super) struct BridgeTransport {
-    /// Whole request lines for the writer task.
-    lines: mpsc::Sender<Vec<u8>>,
+    /// Whole request lines for the writer task. The queue has no limit, so
+    /// a request never waits for room, only for its answer.
+    lines: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
@@ -135,7 +136,7 @@ impl BridgeTransport {
         writer: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         let pending = Pending::new();
-        let (lines, queued) = mpsc::channel(1);
+        let (lines, queued) = mpsc::unbounded_channel();
         let reader = tokio::spawn(Self::demux(reader, Arc::clone(&pending)));
         let writer = tokio::spawn(Self::mux(writer, queued, Arc::clone(&pending)));
         Self {
@@ -233,7 +234,7 @@ impl BridgeTransport {
         line.push(b'\n');
 
         let mut waiter = self.pending.register(id)?;
-        if self.lines.send(line).await.is_err() {
+        if self.lines.send(line).is_err() {
             return Err(Pending::closed_error());
         }
 
@@ -251,7 +252,7 @@ impl BridgeTransport {
     /// leaves the start of a line for the next request to continue.
     async fn mux(
         mut writer: impl AsyncWrite + Unpin,
-        mut lines: mpsc::Receiver<Vec<u8>>,
+        mut lines: mpsc::UnboundedReceiver<Vec<u8>>,
         pending: Arc<Pending>,
     ) {
         while let Some(line) = lines.recv().await {
@@ -594,5 +595,36 @@ mod tests {
 
         let results = transport.resolve(&["op://v/b/f"]).await.unwrap();
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn requests_to_a_bridge_that_does_not_read_end_in_time_and_with_the_connection() {
+        let (transport, _b_read, mut b_write) = pair_holding(8);
+        let request = |limit| {
+            let (id, refs) = (transport.next_id(), &["op://v/a/f"]);
+            let transport = &transport;
+            async move {
+                let request = Request::Resolve { id, refs };
+                transport.request(id, &request, limit).await
+            }
+        };
+        let (short, long) = (Duration::from_millis(20), Duration::from_secs(5));
+
+        // The first request is stuck half way on the pipe. The others wait
+        // behind it.
+        for _ in 0..3 {
+            let answer = tokio::time::timeout(long, request(short)).await;
+            assert!(answer.expect("the limit covers the whole wait").is_err());
+        }
+
+        let malformed = async {
+            tokio::time::sleep(short).await;
+            respond(&mut b_write, "not a response").await;
+        };
+        let (closed, ()) = tokio::join!(tokio::time::timeout(long, request(long)), malformed);
+        assert!(matches!(
+            closed.expect("closing the connection ends the wait"),
+            Ok(Response::Error { .. })
+        ));
     }
 }
