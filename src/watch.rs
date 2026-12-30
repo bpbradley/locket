@@ -11,13 +11,13 @@ mod registered;
 
 use crate::events::{EventHandler, FsEvent, FsEventRegistry};
 use notify::{
-    Config, Event, RecommendedWatcher, Result as NotifyResult, Watcher,
+    Config, Event, EventKindMask, RecommendedWatcher, Result as NotifyResult, Watcher,
     event::{AccessKind, AccessMode, EventKind, ModifyKind},
 };
 use registered::Registered;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
 use thiserror::Error;
@@ -51,28 +51,44 @@ enum ControlFlow {
 /// How many reports wait for the loop before further ones count as lost.
 const QUEUE: usize = 1024;
 
+/// What the monitor is asked to report. Opens and reads are not included.
+const REPORTED: EventKindMask = EventKindMask::CREATE
+    .union(EventKindMask::REMOVE)
+    .union(EventKindMask::MODIFY_NAME)
+    .union(EventKindMask::MODIFY_DATA)
+    .union(EventKindMask::ACCESS_CLOSE);
+
 /// Where the monitor's thread leaves its reports. That thread also answers
 /// every request to watch a path, so it must never wait for room here. A
 /// report that does not fit is dropped and remembered as lost.
 struct Inbox {
     queue: mpsc::Sender<FsEvent>,
     lost: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<notify::Error>>>,
 }
 
 /// The loop's end of an [`Inbox`].
 struct Reports {
     queue: mpsc::Receiver<FsEvent>,
     lost: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<notify::Error>>>,
 }
 
 fn queue(room: usize) -> (Inbox, Reports) {
     let (tx, rx) = mpsc::channel(room);
     let lost = Arc::new(AtomicBool::new(false));
+    let failure = Arc::new(Mutex::new(None));
     let inbox = Inbox {
         queue: tx,
         lost: lost.clone(),
+        failure: failure.clone(),
     };
-    (inbox, Reports { queue: rx, lost })
+    let reports = Reports {
+        queue: rx,
+        lost,
+        failure,
+    };
+    (inbox, reports)
 }
 
 impl Inbox {
@@ -86,7 +102,10 @@ impl Inbox {
                     }
                 }
             }
-            Err(error) => warn!(?error, "notify internal error"),
+            Err(error) => {
+                warn!(%error, "the filesystem monitor could not watch everything");
+                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            }
         }
     }
 
@@ -108,6 +127,15 @@ impl Reports {
             return Some(FsEvent::Overflow);
         }
         self.queue.recv().await
+    }
+
+    /// What the monitor could not do beneath a directory it was asked to
+    /// watch. It has said so by the time the request is answered.
+    fn failure(&self) -> Option<notify::Error> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -146,9 +174,14 @@ impl<H: EventHandler> FsWatcher<H> {
         let (inbox, mut reports) = queue(QUEUE);
         // A directory reached through a link would be reported under the
         // link's name, and nothing beneath a tree is read through a link.
-        let config = Config::default().with_follow_symlinks(false);
+        let config = Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(REPORTED);
         let monitor = RecommendedWatcher::new(move |report| inbox.leave(report), config)?;
         let mut registered = Registered::new(monitor, &self.handler.watches())?;
+        if let Some(error) = reports.failure() {
+            return Err(error.into());
+        }
 
         loop {
             debug!("waiting for fs event");

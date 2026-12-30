@@ -3,7 +3,9 @@
 use super::*;
 use crate::secrets::manager::REMOVAL_RETRIES;
 use crate::testing::wait_for_content;
-use crate::watch::FsWatcher;
+use crate::watch::{FsWatcher, WatchError};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 /// Runs the real watcher over `manager` for as long as `steps` takes. The
@@ -132,6 +134,27 @@ async fn a_file_found_in_a_directory_source_is_watched_itself_where_it_can_be() 
         wait_for_content(&output, Some("hunter2")).await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_directory_of_a_tree_that_cannot_be_watched_stops_the_start() {
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let fx = Fixture::new();
+    let key = fx.template("app/closed/key", "{{ test:user }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    let closed = key.parent().unwrap();
+    let mode = |mode| std::fs::set_permissions(closed, Permissions::from_mode(mode)).unwrap();
+    mode(0o311);
+    let watcher = FsWatcher::new(Duration::from_millis(20), manager);
+    let started = tokio::time::timeout(Duration::from_secs(2), watcher.run()).await;
+    mode(0o755);
+
+    assert!(matches!(started, Ok(Err(WatchError::Notify(_)))));
 }
 
 #[tokio::test]
