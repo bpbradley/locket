@@ -3,8 +3,10 @@ use crate::{error::LocketError, path::AbsolutePath};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::UnixListener;
-use tracing::{error, info};
+use tokio::time::timeout;
+use tracing::{error, info, warn};
 pub mod api;
 pub mod config;
 pub mod driver;
@@ -21,6 +23,10 @@ pub mod types;
 use crate::cmd::PluginConfig;
 use registry::VolumeRegistry;
 use service::DockerPluginService;
+
+/// How long calls that are still running are given at exit. Docker allows
+/// a plugin only a short time between asking it to stop and killing it.
+const LAST_CALLS: Duration = Duration::from_secs(5);
 
 pub struct VolumePlugin {
     config: PluginConfig,
@@ -77,6 +83,11 @@ impl VolumePlugin {
             }
         }
 
+        if timeout(LAST_CALLS, service.settled()).await.is_err() {
+            warn!(
+                "volume calls were still running at exit; a volume may be left half way through one"
+            );
+        }
         Ok(())
     }
 

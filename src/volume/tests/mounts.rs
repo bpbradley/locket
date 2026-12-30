@@ -383,6 +383,32 @@ async fn a_mount_goes_on_after_docker_stops_waiting_and_is_then_released() {
 }
 
 #[tokio::test]
+async fn calls_still_running_can_be_waited_for() {
+    let host = Host::new();
+    let driver = Uncancellable::new(Arc::new(host.start().await));
+    let (app, id) = (name("app"), mount_id());
+    driver
+        .create(
+            app.clone(),
+            host.options(&[("secret.key", "{{ test:key }}")]),
+        )
+        .await
+        .unwrap();
+
+    host.providers.stalled.store(true, Ordering::SeqCst);
+    let waited = tokio::time::timeout(Duration::from_millis(20), driver.mount(&app, &id)).await;
+    assert!(waited.is_err());
+    host.providers.stalled.store(false, Ordering::SeqCst);
+
+    // The plugin waits like this before it exits, so the mount nobody
+    // waits for is released and not left on record.
+    tokio::time::timeout(Duration::from_secs(5), driver.settled())
+        .await
+        .expect("the call ends");
+    assert!(!host.mounter.holds(&host.mountpoint("app")));
+}
+
+#[tokio::test]
 async fn a_failed_save_undoes_only_what_the_request_added() {
     let host = Host::new();
     let registry = host.start().await;

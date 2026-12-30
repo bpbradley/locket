@@ -400,7 +400,17 @@ impl VolumeDriver for VolumeRegistry {
             self.release(&mut vol).await?;
         }
 
-        self.volumes.write().await.remove(name);
+        // Another removal of this volume may have finished while this one
+        // waited for it, and the name may be a new volume's by now.
+        {
+            let mut volumes = self.volumes.write().await;
+            if volumes
+                .get(name)
+                .is_some_and(|held| Arc::ptr_eq(held, &vol_arc))
+            {
+                volumes.remove(name);
+            }
+        }
 
         // Docker keeps a volume whose removal failed and asks again, so the
         // volume has to be here to answer.

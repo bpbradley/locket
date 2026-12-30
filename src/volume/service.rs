@@ -56,6 +56,11 @@ impl DockerPluginService {
         }
     }
 
+    /// Waits until no call that changes a volume is running.
+    pub async fn settled(&self) {
+        self.driver.settled().await;
+    }
+
     async fn handle(&self, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, PluginError> {
         let path = req.uri().path();
         info!(method = ?req.method(), path = path, "Received request");
