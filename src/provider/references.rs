@@ -192,7 +192,11 @@ mod tests {
             type Reference = BaoReference;
         }
 
-        assert!(Parser.parse("bao://secret/app/field").is_some());
+        let reference = Parser.parse("bao://secret/app/field");
+        assert!(reference.is_some());
+        // URL parsing drops these from the end, so they are no part of it.
+        assert_eq!(Parser.parse("bao://secret/app/field \u{1}\n"), reference);
+
         for text in [
             "bao://secret/app/field\nPASSWORD=inline-marker",
             "bao://secret/app/field\tPASSWORD=inline-marker",

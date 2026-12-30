@@ -7,10 +7,6 @@ use thiserror::Error;
 use url::Url;
 
 /// The text of a reference, parsed as a URL.
-///
-/// URL parsing drops tabs and line breaks silently. With them gone,
-/// the lines of a whole file would read as one reference, so text that
-/// holds any is never a `ReferenceUrl`.
 #[derive(Debug)]
 pub struct ReferenceUrl<'a> {
     written: &'a str,
@@ -19,6 +15,7 @@ pub struct ReferenceUrl<'a> {
 
 impl<'a> ReferenceUrl<'a> {
     fn parse(written: &'a str) -> Result<Self, UrlError> {
+        let written = written.trim_matches(|c| c <= ' ');
         if written.contains(['\t', '\n', '\r']) {
             return Err(UrlError::Whitespace);
         }
@@ -28,7 +25,8 @@ impl<'a> ReferenceUrl<'a> {
         })
     }
 
-    /// The text as it was written. The parsed URL is normalized.
+    /// The text as it was written, with whitespace trimmed.
+    /// The parsed URL is normalized.
     pub fn as_written(&self) -> &'a str {
         self.written
     }
