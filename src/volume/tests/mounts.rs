@@ -286,8 +286,11 @@ async fn a_provider_that_never_answers_fails_the_mount_after_a_time() {
 }
 
 #[tokio::test]
-async fn a_fetch_that_gets_no_answer_fails_after_a_time() {
-    struct Silent;
+async fn a_provider_that_gave_no_answer_is_not_asked_again_for_a_time() {
+    #[derive(Default)]
+    struct Silent {
+        asked: AtomicUsize,
+    }
 
     impl ReferenceParser for Silent {
         fn parse(&self, _: &str) -> Option<SecretReference> {
@@ -301,16 +304,26 @@ async fn a_fetch_that_gets_no_answer_fails_after_a_time() {
             &self,
             _: &[SecretReference],
         ) -> Result<HashMap<SecretReference, SecretString>, ProviderError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             std::future::pending().await
         }
     }
 
-    let silent: Arc<dyn SecretsProvider> = Arc::new(Silent);
-    let provider = TimeLimited::new(silent, std::time::Duration::from_millis(20));
+    let silent = Arc::new(Silent::default());
+    let limit = Duration::from_millis(20);
+    let provider = Breaker::new(silent.clone(), limit);
+    let timed_out =
+        |answer: Result<_, ProviderError>| matches!(answer, Err(ProviderError::TimedOut(_)));
 
-    let answer = provider.fetch_map(&[]).await;
+    assert!(timed_out(provider.fetch_map(&[]).await));
 
-    assert!(matches!(answer, Err(ProviderError::TimedOut(_))));
+    // A mount asks once for every template. Only the first one waits.
+    assert!(timed_out(provider.fetch_map(&[]).await));
+    assert_eq!(silent.asked.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(limit).await;
+    assert!(timed_out(provider.fetch_map(&[]).await));
+    assert_eq!(silent.asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

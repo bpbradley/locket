@@ -7,14 +7,14 @@ use crate::provider::{
 use async_trait::async_trait;
 use secrecy::SecretString;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
-/// How long a volume waits for its provider. A volume is held while it is
-/// provisioned or refreshed, so a provider that never answers would hold
-/// it for good.
+/// How long a volume waits for its provider to answer. A volume is held
+/// while it is provisioned or refreshed, so a provider that never answers
+/// would hold it for good.
 pub(super) const PATIENCE: Duration = Duration::from_secs(30);
 
 #[async_trait]
@@ -48,7 +48,7 @@ impl<S: ProviderSource> ProviderSource for TimeLimited<S> {
         let provider = timeout(self.limit, self.inner.provider(args))
             .await
             .map_err(|_| ProviderError::TimedOut(self.limit))??;
-        Ok(Arc::new(TimeLimited::new(provider, self.limit)))
+        Ok(Arc::new(Breaker::new(provider, self.limit)))
     }
 }
 
@@ -67,6 +67,65 @@ impl SecretsProvider for TimeLimited<Arc<dyn SecretsProvider>> {
         timeout(self.limit, self.inner.fetch_map(references))
             .await
             .map_err(|_| ProviderError::TimedOut(self.limit))?
+    }
+}
+
+/// A circuit breaker: once the provider has let a call run out of time,
+/// calls fail at once until `rest` has passed.
+///
+/// A mount or a refresh asks once for every template, and whatever waits
+/// for one call that goes unanswered would wait as long for each of the
+/// others.
+pub(super) struct Breaker<P> {
+    provider: P,
+    rest: Duration,
+    silent_until: Mutex<Option<Instant>>,
+}
+
+impl Breaker<TimeLimited<Arc<dyn SecretsProvider>>> {
+    /// Gives `provider` `limit` to answer, and does not ask it again for
+    /// as long once it has not.
+    pub(super) fn new(provider: Arc<dyn SecretsProvider>, limit: Duration) -> Self {
+        Self {
+            provider: TimeLimited::new(provider, limit),
+            rest: limit,
+            silent_until: Mutex::new(None),
+        }
+    }
+}
+
+impl<P> Breaker<P> {
+    fn silent_until(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.silent_until
+            .lock()
+            .expect("nothing panics while holding this lock")
+    }
+}
+
+impl<P: ReferenceParser> ReferenceParser for Breaker<P> {
+    fn parse(&self, raw: &str) -> Option<SecretReference> {
+        self.provider.parse(raw)
+    }
+}
+
+#[async_trait]
+impl<P: SecretsProvider> SecretsProvider for Breaker<P> {
+    async fn fetch_map(
+        &self,
+        references: &[SecretReference],
+    ) -> Result<HashMap<SecretReference, SecretString>, ProviderError> {
+        if self
+            .silent_until()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(ProviderError::TimedOut(self.rest));
+        }
+
+        let answer = self.provider.fetch_map(references).await;
+        if let Err(ProviderError::TimedOut(_)) = answer {
+            *self.silent_until() = Some(Instant::now() + self.rest);
+        }
+        answer
     }
 }
 

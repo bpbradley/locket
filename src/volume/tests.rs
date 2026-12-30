@@ -9,7 +9,7 @@ use super::config::{MountConfig, VolumeArgs};
 use super::driver::{Uncancellable, VolumeDriver};
 use super::error::PluginError;
 use super::mount::{Mounter, tmpfs_options};
-use super::providers::{ProviderSource, TimeLimited};
+use super::providers::{Breaker, ProviderSource, TimeLimited};
 use super::registry::VolumeRegistry;
 use super::types::{DockerOptions, MountId, VolumeName};
 use crate::error::LocketError;
