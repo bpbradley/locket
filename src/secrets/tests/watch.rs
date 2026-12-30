@@ -1,9 +1,9 @@
 //! Batches of filesystem changes handled after startup.
 
 use super::*;
+use crate::attempts::RETRIES;
 use crate::events::StoppableHandler;
 use crate::provider::Interruptible;
-use crate::secrets::manager::RETRIES;
 use crate::testing::wait_for_content;
 use crate::watch::{FsWatcher, WatchError};
 use std::fs::Permissions;

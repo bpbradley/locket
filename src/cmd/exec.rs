@@ -111,14 +111,73 @@ impl EventHandler for ExecOrchestrator {
     }
 
     fn retry_at(&self) -> Option<Instant> {
-        self.files.retry_at()
+        let (files, process) = (self.files.retry_at(), self.process.retry_at());
+        files.into_iter().chain(process).min()
     }
 
+    /// Called at the earlier of two times, so only for whoever is due.
     async fn retry(&mut self) -> Result<(), HandlerError> {
-        self.files.retry().await
+        if is_due(&self.files) {
+            self.files.retry().await?;
+        }
+        if is_due(&self.process) {
+            self.process.retry().await?;
+        }
+        Ok(())
     }
 
     async fn cleanup(&mut self) {
         self.process.cleanup().await;
+    }
+}
+
+fn is_due(handler: &impl EventHandler) -> bool {
+    handler.retry_at().is_some_and(|at| at <= Instant::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::FsEvent;
+    use crate::path::AbsolutePath;
+    use crate::process::ShellCommand;
+    use crate::testing::{Fixture, MockProvider, wait_for_content};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_environment_that_could_not_be_reloaded_is_tried_again_when_it_is_due() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "FOO=1\n");
+        let starts = fx.root().join("starts");
+        let provider = Arc::new(MockProvider::new([("test:user", "admin")]));
+
+        let plan = EnvPlan::new(vec![format!("@{}", env_file.display()).parse().unwrap()]).unwrap();
+        let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
+        let mut process = ProcessManager::new(
+            EnvManager::new(plan, provider.clone()),
+            ShellCommand::new("sh".into(), vec!["-c".into(), record_start]),
+            false,
+            Duration::from_secs(5),
+        );
+        process.start().await.unwrap();
+        wait_for_content(&starts, Some("1\n")).await;
+        let files = SecretFileManager::new(fx.config(&[]), provider.clone()).unwrap();
+        let mut handler = ExecOrchestrator::new(process, files);
+
+        provider.set_outage(true);
+        std::fs::write(&env_file, "FOO=test:user\n").unwrap();
+        let changed = Changes::from_iter([FsEvent::Changed(AbsolutePath::new(&env_file))]);
+        handler.handle(&changed).await.unwrap();
+        provider.set_outage(false);
+        let due = handler.retry_at().expect("a further attempt is made");
+
+        handler.retry().await.unwrap();
+        assert_eq!(provider.fetch_calls(), 1, "nothing is due yet");
+
+        tokio::time::sleep_until(due).await;
+        handler.retry().await.unwrap();
+        wait_for_content(&starts, Some("1\nadmin\n")).await;
+        assert_eq!(handler.retry_at(), None);
+        handler.cleanup().await;
     }
 }

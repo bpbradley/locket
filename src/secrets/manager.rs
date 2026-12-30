@@ -3,6 +3,7 @@
 //! [`InjectionPlan`] validates a configuration. [`SecretFileManager`] keeps
 //! its outputs in line with its sources.
 
+use crate::attempts::{Attempts, RETRIES};
 use crate::events::{Changes, EventHandler, HandlerError, Watches};
 use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::SecretsProvider;
@@ -17,7 +18,6 @@ use crate::source::Survey;
 use async_trait::async_trait;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{error, warn};
 
@@ -97,25 +97,14 @@ fn sources(routes: &RouteTable) -> Vec<AbsolutePath> {
         .collect()
 }
 
-/// How long to wait before each further attempt at what failed: a removal,
-/// or a write. Once they are used up, the output stays as it is until one
-/// of the sources changes.
-pub(super) const RETRIES: [Duration; 4] = [
-    Duration::from_secs(1),
-    Duration::from_secs(10),
-    Duration::from_secs(60),
-    Duration::from_secs(600),
-];
-
-/// Spaces out the further attempts at removals and writes that failed.
-/// They run on a timer, because nothing may happen on disk to prompt
-/// another look: a provider that failed to answer changes no source.
+/// Spaces out the further attempts at removals and writes that failed. Once
+/// they are used up, an output stays as it is until one of the sources
+/// changes.
 #[derive(Debug, Default)]
 struct Backoff {
     /// The files the attempts are for.
     stuck: BTreeSet<AbsolutePath>,
-    spent: usize,
-    due: Option<Instant>,
+    attempts: Attempts,
 }
 
 impl Backoff {
@@ -129,28 +118,16 @@ impl Backoff {
             return;
         }
         if !stuck.is_subset(&self.stuck) {
-            self.spent = 0;
-            self.due = None;
+            self.attempts = Attempts::default();
         }
         self.stuck = stuck;
-        if self.due.is_none() {
-            self.due = RETRIES.get(self.spent).map(|delay| Instant::now() + *delay);
-        }
+        self.attempts.schedule();
     }
 
     /// Drops every file that is not among `waiting`. One whose source has
     /// changed since is no longer, so if it fails again it counts as new.
     fn retain(&mut self, waiting: &BTreeSet<AbsolutePath>) {
         self.stuck.retain(|path| waiting.contains(path));
-    }
-
-    fn spend(&mut self) {
-        self.due = None;
-        self.spent += 1;
-    }
-
-    fn exhausted(&self) -> bool {
-        self.due.is_none() && self.spent >= RETRIES.len()
     }
 }
 
@@ -298,15 +275,15 @@ impl EventHandler for SecretFileManager {
     }
 
     fn retry_at(&self) -> Option<Instant> {
-        self.backoff.due
+        self.backoff.attempts.due()
     }
 
     async fn retry(&mut self) -> Result<(), HandlerError> {
-        self.backoff.spend();
+        self.backoff.attempts.spend();
         self.registry.retry();
         let _ = self.reconcile(OnFailure::Continue).await;
 
-        if self.backoff.exhausted() {
+        if self.backoff.attempts.exhausted() {
             let attempts = RETRIES.len();
             for path in self.registry.leftovers() {
                 error!(

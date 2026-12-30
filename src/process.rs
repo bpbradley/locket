@@ -6,6 +6,7 @@
 //! and restarts the child process when relevant changes occur.
 
 use crate::{
+    attempts::{Attempts, RETRIES},
     binding::EnvKey,
     env::{EnvError, EnvManager},
     events::{Changes, EventHandler, HandlerError, Watches},
@@ -32,6 +33,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Errors specific to process lifecycle management.
@@ -194,6 +196,8 @@ pub struct ProcessManager {
     env: EnvManager,
     cmd: ShellCommand,
     env_hash: u64,
+    /// At an environment that could not be resolved again.
+    attempts: Attempts,
     state: ProcessState,
     /// Saved terminal state (for restoring TTY after child exit).
     termios: Option<Mutex<Termios>>,
@@ -217,6 +221,7 @@ impl ProcessManager {
             env,
             cmd,
             env_hash: 0,
+            attempts: Attempts::default(),
             state: ProcessState::Idle,
             termios,
             interactive,
@@ -363,6 +368,42 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Restarts the child if its environment has changed. One that cannot be
+    /// resolved leaves the child as it is.
+    async fn refresh(&mut self) {
+        let resolved = match self.env.reload().await {
+            Ok(resolved) => resolved,
+            Err(EnvError::Provider(ProviderError::Interrupted)) => {
+                debug!("stopped before the environment was reloaded");
+                return;
+            }
+            Err(e) => {
+                error!("Failed to reload environment: {}", e);
+                self.attempts.schedule();
+                if self.attempts.exhausted() {
+                    error!(
+                        attempts = RETRIES.len(),
+                        "the command keeps the environment it has until a source changes"
+                    );
+                }
+                return;
+            }
+        };
+        self.attempts = Attempts::default();
+
+        let new_hash = Self::hash_env(&resolved);
+        if new_hash == self.env_hash {
+            debug!("Files changed but resolved environment is identical; skipping restart");
+            return;
+        }
+        self.env_hash = new_hash;
+        info!("Environment changed, restarting process...");
+
+        if let Err(e) = self.restart(&resolved).await {
+            error!("Failed to restart process: {}", e);
+        }
+    }
+
     pub async fn stop(&mut self) {
         let old_state = std::mem::replace(&mut self.state, ProcessState::Idle);
 
@@ -466,28 +507,18 @@ impl EventHandler for ProcessManager {
         if !changes.affects(|path| self.env.tracks(path)) {
             return Ok(());
         }
-        match self.env.reload().await {
-            Ok(resolved) => {
-                let new_hash = Self::hash_env(&resolved);
-                if new_hash != self.env_hash {
-                    self.env_hash = new_hash;
-                    tracing::info!("Environment changed, restarting process...");
+        self.attempts = Attempts::default();
+        self.refresh().await;
+        Ok(())
+    }
 
-                    if let Err(e) = self.restart(&resolved).await {
-                        error!("Failed to restart process: {}", e);
-                    }
-                } else {
-                    debug!("Files changed but resolved environment is identical; skipping restart");
-                }
-            }
-            Err(EnvError::Provider(ProviderError::Interrupted)) => {
-                debug!("stopped before the environment was reloaded");
-            }
-            Err(e) => {
-                // Log but don't crash the watcher loop
-                error!("Failed to reload environment: {}", e);
-            }
-        }
+    fn retry_at(&self) -> Option<Instant> {
+        self.attempts.due()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.attempts.spend();
+        self.refresh().await;
         Ok(())
     }
 
