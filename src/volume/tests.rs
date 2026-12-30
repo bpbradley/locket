@@ -1,6 +1,7 @@
 //! Volume lifecycle, exercised through the driver interface with the
 //! kernel mount and the provider replaced by in-process fakes.
 
+mod exit;
 mod mounts;
 mod options;
 

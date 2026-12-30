@@ -2,6 +2,8 @@ use crate::events::wait_for_signal;
 use crate::{error::LocketError, path::AbsolutePath};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::graceful::GracefulShutdown;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
@@ -56,38 +58,7 @@ impl VolumePlugin {
 
         info!(socket=?socket_path, "Docker Plugin listening");
 
-        let exit = wait_for_signal(false);
-        tokio::pin!(exit);
-
-        loop {
-            tokio::select! {
-                accept_result = listener.accept() => {
-                    match accept_result {
-                        Ok((stream, _addr)) => {
-                            let io = TokioIo::new(stream);
-                            let svc = service.clone();
-
-                            tokio::task::spawn(async move {
-                                if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
-                                    error!("Error serving connection: {:?}", err);
-                                }
-                            });
-                        }
-                        Err(e) => error!("Socket accept error: {}", e),
-                    }
-                }
-
-                _ = &mut exit => {
-                    break;
-                }
-            }
-        }
-
-        if timeout(LAST_CALLS, service.settled()).await.is_err() {
-            warn!(
-                "volume calls were still running at exit; a volume may be left half way through one"
-            );
-        }
+        serve(listener, service, wait_for_signal(false)).await;
         Ok(())
     }
 
@@ -105,6 +76,49 @@ impl VolumePlugin {
                 .map_err(LocketError::Io)?;
         }
         Ok(())
+    }
+}
+
+/// Answers calls until `exit` completes, then lets the running ones finish.
+///
+/// The socket and every idle connection are closed first, so no call starts
+/// during that wait. Docker makes a call again when it cannot connect, but
+/// takes an error for the answer.
+async fn serve(
+    listener: UnixListener,
+    service: DockerPluginService,
+    exit: impl Future<Output = ()>,
+) {
+    let connections = GracefulShutdown::new();
+    tokio::pin!(exit);
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => {
+                    let connection = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service.clone());
+                    let connection = connections.watch(connection);
+                    tokio::spawn(async move {
+                        if let Err(err) = connection.await {
+                            error!("Error serving connection: {:?}", err);
+                        }
+                    });
+                }
+                Err(e) => error!("Socket accept error: {}", e),
+            },
+            () = &mut exit => break,
+        }
+    }
+    drop(listener);
+
+    let last_calls = async {
+        connections.shutdown().await;
+        // Docker may have hung up on a call that still runs.
+        service.settled().await;
+    };
+    if timeout(LAST_CALLS, last_calls).await.is_err() {
+        warn!("volume calls were still running at exit; a volume may be left half way through one");
     }
 }
 
