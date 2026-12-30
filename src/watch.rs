@@ -8,22 +8,18 @@
 //! and how to handle the resulting events.
 
 mod registered;
+mod reports;
 
-use crate::events::{EventHandler, FsEvent, FsEventRegistry};
-use notify::{
-    Config, Event, EventKindMask, RecommendedWatcher, Result as NotifyResult, Watcher,
-    event::{AccessKind, AccessMode, EventKind, ModifyKind},
-};
+use crate::events::{EventHandler, FsEventRegistry};
+use notify::{Config, RecommendedWatcher, Watcher};
 use registered::Registered;
+use reports::{QUEUE, REPORTED, Reports, queue};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
 use thiserror::Error;
-use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -46,97 +42,6 @@ pub enum WatchError {
 enum ControlFlow {
     Continue,
     Break,
-}
-
-/// How many reports wait for the loop before further ones count as lost.
-const QUEUE: usize = 1024;
-
-/// What the monitor is asked to report. Opens and reads are not included.
-const REPORTED: EventKindMask = EventKindMask::CREATE
-    .union(EventKindMask::REMOVE)
-    .union(EventKindMask::MODIFY_NAME)
-    .union(EventKindMask::MODIFY_DATA)
-    .union(EventKindMask::ACCESS_CLOSE);
-
-/// Where the monitor's thread leaves its reports. That thread also answers
-/// every request to watch a path, so it must never wait for room here. A
-/// report that does not fit is dropped and remembered as lost.
-struct Inbox {
-    queue: mpsc::Sender<FsEvent>,
-    lost: Arc<AtomicBool>,
-    failure: Arc<Mutex<Option<notify::Error>>>,
-}
-
-/// The loop's end of an [`Inbox`].
-struct Reports {
-    queue: mpsc::Receiver<FsEvent>,
-    lost: Arc<AtomicBool>,
-    failure: Arc<Mutex<Option<notify::Error>>>,
-}
-
-fn queue(room: usize) -> (Inbox, Reports) {
-    let (tx, rx) = mpsc::channel(room);
-    let lost = Arc::new(AtomicBool::new(false));
-    let failure = Arc::new(Mutex::new(None));
-    let inbox = Inbox {
-        queue: tx,
-        lost: lost.clone(),
-        failure: failure.clone(),
-    };
-    let reports = Reports {
-        queue: rx,
-        lost,
-        failure,
-    };
-    (inbox, reports)
-}
-
-impl Inbox {
-    /// Reports about metadata and reads never take up room.
-    fn leave(&self, report: NotifyResult<Event>) {
-        match report {
-            Ok(event) => {
-                for event in fs_events(&event) {
-                    if self.queue.try_send(event).is_err() {
-                        self.lose();
-                    }
-                }
-            }
-            Err(error) => {
-                warn!(%error, "the filesystem monitor could not watch everything");
-                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-            }
-        }
-    }
-
-    /// Report is lost. The loop may have emptied the queue since it
-    /// was found full and be waiting on it, where the mark alone would go
-    /// unseen until the next report. Whatever the queue holds once the mark
-    /// is set wakes the loop, which then finds the mark.
-    fn lose(&self) {
-        self.lost.store(true, Ordering::SeqCst);
-        let _ = self.queue.try_send(FsEvent::Overflow);
-    }
-}
-
-impl Reports {
-    /// The next report, or `None` once the monitor is gone. Reports that
-    /// were dropped come out as one [`FsEvent::Overflow`].
-    async fn next(&mut self) -> Option<FsEvent> {
-        if self.lost.swap(false, Ordering::SeqCst) {
-            return Some(FsEvent::Overflow);
-        }
-        self.queue.recv().await
-    }
-
-    /// What the monitor could not do beneath a directory it was asked to
-    /// watch. It has said so by the time the request is answered.
-    fn failure(&self) -> Option<notify::Error> {
-        self.failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
 }
 
 /// A Filesystem watcher that manages the lifecycle of event collection, debouncing, and flushing.
@@ -294,33 +199,6 @@ async fn reached(deadline: Option<Instant>) {
     }
 }
 
-/// Translates one report of the monitor. Reports about metadata and reads
-/// say nothing about content and are dropped.
-///
-/// A file closed after being open for writing counts as changed: content
-/// written through a memory map is reported in no other way.
-fn fs_events(event: &Event) -> Vec<FsEvent> {
-    if event.need_rescan() {
-        return vec![FsEvent::Overflow];
-    }
-
-    let changed = || {
-        event
-            .paths
-            .iter()
-            .map(|p| FsEvent::Changed(p.into()))
-            .collect()
-    };
-    match &event.kind {
-        EventKind::Any
-        | EventKind::Create(_)
-        | EventKind::Remove(_)
-        | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_))
-        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => changed(),
-        _ => Vec::new(),
-    }
-}
-
 /// Debounce duration wrapper to support human-readable parsing and sane defaults for watcher
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -381,10 +259,8 @@ impl Default for DebounceDuration {
 mod tests {
     use super::*;
     use crate::events::{Changes, HandlerError, StoppableHandler, Watches};
-    use crate::path::AbsolutePath;
     use async_trait::async_trait;
     use futures::future::BoxFuture;
-    use notify::event::{CreateKind, Flag, MetadataKind, RenameMode};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -442,77 +318,5 @@ mod tests {
 
         assert!(stopped.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    fn report(kind: EventKind, paths: &[&str]) -> Event {
-        paths
-            .iter()
-            .fold(Event::new(kind), |event, path| event.add_path(path.into()))
-    }
-
-    #[tokio::test]
-    async fn a_report_that_finds_no_room_is_dropped_and_counted_as_lost() {
-        let (inbox, mut reports) = queue(1);
-        let created = |path| Ok(report(EventKind::Create(CreateKind::File), &[path]));
-        let opened = Ok(report(EventKind::Access(AccessKind::Any), &["/a"]));
-
-        inbox.leave(opened);
-        inbox.leave(created("/a"));
-        inbox.leave(created("/b"));
-
-        assert_eq!(reports.next().await, Some(FsEvent::Overflow));
-        assert_eq!(
-            reports.next().await,
-            Some(FsEvent::Changed(AbsolutePath::new("/a")))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_mark_left_while_the_loop_waits_wakes_it() {
-        let (inbox, mut reports) = queue(1);
-        let waiting = tokio::spawn(async move { reports.next().await });
-        tokio::task::yield_now().await;
-
-        inbox.lose();
-
-        let woken = time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("the loop does not wait for another report");
-        assert_eq!(woken.expect("the loop ran"), Some(FsEvent::Overflow));
-    }
-
-    #[test]
-    fn reports_name_the_paths_to_look_at() {
-        let path = AbsolutePath::new;
-
-        assert_eq!(
-            fs_events(&report(EventKind::Create(CreateKind::File), &["/a"])),
-            [FsEvent::Changed(path("/a"))]
-        );
-        assert_eq!(
-            fs_events(&report(
-                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-                &["/a", "/b"]
-            )),
-            [FsEvent::Changed(path("/a")), FsEvent::Changed(path("/b"))]
-        );
-        assert_eq!(
-            fs_events(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),
-            [FsEvent::Overflow]
-        );
-        assert_eq!(
-            fs_events(&report(
-                EventKind::Access(AccessKind::Close(AccessMode::Write)),
-                &["/a"]
-            )),
-            [FsEvent::Changed(path("/a"))]
-        );
-        for unrelated_to_content in [
-            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
-            EventKind::Access(AccessKind::Close(AccessMode::Read)),
-            EventKind::Access(AccessKind::Open(AccessMode::Any)),
-        ] {
-            assert_eq!(fs_events(&report(unrelated_to_content, &["/a"])), []);
-        }
     }
 }
