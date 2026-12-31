@@ -3,7 +3,7 @@ use crate::{
     binding::EnvSecret,
     env::{EnvManager, EnvPlan},
     error::LocketError,
-    events::{self, Changes, EventHandler, HandlerError, StoppableHandler, Watches},
+    events::{self, Changes, EventHandler, Handled, HandlerError, StoppableHandler, Watches},
     process::ProcessManager,
     provider::{Interruptible, SecretsProvider},
     secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
@@ -11,7 +11,6 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use std::sync::Arc;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -100,9 +99,13 @@ impl EventHandler for ExecOrchestrator {
     }
 
     /// Each handler picks the paths it reads out of the batch.
-    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
-        self.files.handle(changes).await?;
-        self.process.handle(changes).await
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+        let files = self.files.handle(changes).await?;
+        let process = self.process.handle(changes).await?;
+        Ok(match (files, process) {
+            (Handled::Ignored, Handled::Ignored) => Handled::Ignored,
+            _ => Handled::Acted,
+        })
     }
 
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
@@ -110,29 +113,18 @@ impl EventHandler for ExecOrchestrator {
         self.process.wait()
     }
 
-    fn retry_at(&self) -> Option<Instant> {
-        let (files, process) = (self.files.retry_at(), self.process.retry_at());
-        files.into_iter().chain(process).min()
+    fn unfinished(&self) -> bool {
+        self.files.unfinished() || self.process.unfinished()
     }
 
-    /// Called at the earlier of two times, so only for whoever is due.
     async fn retry(&mut self) -> Result<(), HandlerError> {
-        if is_due(&self.files) {
-            self.files.retry().await?;
-        }
-        if is_due(&self.process) {
-            self.process.retry().await?;
-        }
-        Ok(())
+        self.files.retry().await?;
+        self.process.retry().await
     }
 
     async fn cleanup(&mut self) {
         self.process.cleanup().await;
     }
-}
-
-fn is_due(handler: &impl EventHandler) -> bool {
-    handler.retry_at().is_some_and(|at| at <= Instant::now())
 }
 
 #[cfg(test)]
@@ -145,7 +137,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn an_environment_that_could_not_be_reloaded_is_tried_again_when_it_is_due() {
+    async fn an_environment_that_could_not_be_reloaded_stays_unfinished_until_it_is() {
         let fx = Fixture::new();
         let env_file = fx.write("app.env", "FOO=1\n");
         let starts = fx.root().join("starts");
@@ -168,16 +160,12 @@ mod tests {
         std::fs::write(&env_file, "FOO=test:user\n").unwrap();
         let changed = Changes::from_iter([FsEvent::Changed(AbsolutePath::new(&env_file))]);
         handler.handle(&changed).await.unwrap();
+        assert!(handler.unfinished());
+
         provider.set_outage(false);
-        let due = handler.retry_at().expect("a further attempt is made");
-
-        handler.retry().await.unwrap();
-        assert_eq!(provider.fetch_calls(), 1, "nothing is due yet");
-
-        tokio::time::sleep_until(due).await;
         handler.retry().await.unwrap();
         wait_for_content(&starts, Some("1\nadmin\n")).await;
-        assert_eq!(handler.retry_at(), None);
+        assert!(!handler.unfinished());
         handler.cleanup().await;
     }
 }

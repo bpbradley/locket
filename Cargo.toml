@@ -146,6 +146,7 @@ sha2 = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 assert_fs.workspace = true
 

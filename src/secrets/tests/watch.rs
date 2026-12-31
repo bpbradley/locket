@@ -1,8 +1,7 @@
 //! Batches of filesystem changes handled after startup.
 
 use super::*;
-use crate::attempts::RETRIES;
-use crate::events::StoppableHandler;
+use crate::events::{Handled, StoppableHandler};
 use crate::provider::Interruptible;
 use crate::testing::wait_for_content;
 use crate::watch::{FsWatcher, WatchError};
@@ -274,14 +273,14 @@ async fn lost_events_are_made_up_for_by_looking_at_every_source() {
 }
 
 #[tokio::test]
-async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source_to_change() {
+async fn a_removal_that_fails_stays_unfinished_until_it_succeeds() {
     let fx = Fixture::new();
     let first = fx.template("app/first", "{{ test:user }}");
     let second = fx.template("app/second", "{{ test:pass }}");
     let mut manager =
         SecretFileManager::new(fx.config(&["app/=@{root}/templates/app/"]), provider()).unwrap();
     manager.inject_all().await.unwrap();
-    assert_eq!(manager.retry_at(), None);
+    assert!(!manager.unfinished());
 
     // No removal passes a link, so one in place of the output directory
     // makes every removal fail.
@@ -295,40 +294,35 @@ async fn a_removal_that_fails_is_tried_again_a_few_times_then_waits_for_a_source
         std::fs::rename(&aside, &dir).unwrap();
     };
 
-    // A failure that passes. The next attempt needs no event.
     block();
     std::fs::remove_file(&first).unwrap();
     manager.handle(&touched([&first])).await.unwrap();
-    assert!(manager.retry_at().is_some());
+    manager.retry().await.unwrap();
+    assert!(manager.unfinished());
     clear();
     manager.retry().await.unwrap();
     assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
-    assert_eq!(manager.retry_at(), None);
+    assert!(!manager.unfinished());
 
-    // A failure that stays. The attempts run out.
+    // The next one fails as well, and nothing tries it again before the
+    // source returns.
     block();
     std::fs::remove_file(&second).unwrap();
     manager.handle(&touched([&second])).await.unwrap();
-    let mut attempts = 0;
-    while manager.retry_at().is_some() {
-        manager.retry().await.unwrap();
-        attempts += 1;
-    }
-    assert_eq!(attempts, RETRIES.len());
     clear();
     assert_eq!(fx.outputs(), tree([("app/second", "hunter2")]));
 
-    // The file is still known to be in the way. When its source returns,
-    // the new content replaces it, and no late attempt removes that.
+    // The file is still known to be in the way. The new content replaces
+    // it, and no late attempt removes that.
     std::fs::write(&second, "returned").unwrap();
     manager.handle(&touched([&second])).await.unwrap();
     manager.retry().await.unwrap();
     assert_eq!(fx.outputs(), tree([("app/second", "returned")]));
-    assert_eq!(manager.retry_at(), None);
+    assert!(!manager.unfinished());
 }
 
 #[tokio::test]
-async fn a_write_that_fails_is_tried_again_a_few_times_then_waits_for_its_source_to_change() {
+async fn a_write_that_fails_is_made_by_the_next_plan_that_can() {
     let fx = Fixture::new();
     let key = fx.template("app/key", "{{ test:user }}");
     let provider = provider();
@@ -339,46 +333,34 @@ async fn a_write_that_fails_is_tried_again_a_few_times_then_waits_for_its_source
     .unwrap();
     manager.inject_all().await.unwrap();
 
-    // A failure that passes. The next attempt needs no event.
+    // Without a change on disk.
     provider.set_outage(true);
     std::fs::write(&key, "{{ test:pass }}").unwrap();
     manager.handle(&touched([&key])).await.unwrap();
     assert_eq!(fx.outputs(), tree([("app/key", "admin")]));
-    assert!(manager.retry_at().is_some());
-
-    // A batch about another source is no further attempt.
-    let asked = provider.fetch_calls();
-    let other = fx.template("app/other", "plain");
-    manager.handle(&touched([&other])).await.unwrap();
-    assert_eq!(provider.fetch_calls(), asked);
-
+    assert!(manager.unfinished());
     provider.set_outage(false);
     manager.retry().await.unwrap();
-    assert_eq!(
-        fx.outputs(),
-        tree([("app/key", "hunter2"), ("app/other", "plain")])
-    );
-    assert_eq!(manager.retry_at(), None);
+    assert_eq!(fx.outputs(), tree([("app/key", "hunter2")]));
+    assert!(!manager.unfinished());
 
-    // A failure that stays. The attempts run out.
+    // With a change of another source, but not with one nothing reads.
     provider.set_outage(true);
     std::fs::write(&key, "{{ test:user }}").unwrap();
     manager.handle(&touched([&key])).await.unwrap();
-    let mut attempts = 0;
-    while manager.retry_at().is_some() {
-        manager.retry().await.unwrap();
-        attempts += 1;
-    }
-    assert_eq!(attempts, RETRIES.len());
-    assert_eq!(fx.outputs()["app/key"], "hunter2");
-
-    // The changed source fails as well, which is a failure of its own.
-    std::fs::write(&key, "again {{ test:user }}").unwrap();
-    manager.handle(&touched([&key])).await.unwrap();
-    assert!(manager.retry_at().is_some());
     provider.set_outage(false);
-    manager.retry().await.unwrap();
-    assert_eq!(fx.outputs()["app/key"], "again admin");
+    let unread = fx.root().join("unread");
+    let handled = manager.handle(&touched([&unread])).await.unwrap();
+    assert_eq!(handled, Handled::Ignored);
+    assert!(manager.unfinished());
+    let other = fx.template("app/other", "plain");
+    let handled = manager.handle(&touched([&other])).await.unwrap();
+    assert_eq!(handled, Handled::Acted);
+    assert_eq!(
+        fx.outputs(),
+        tree([("app/key", "admin"), ("app/other", "plain")])
+    );
+    assert!(!manager.unfinished());
 }
 
 #[tokio::test]
@@ -394,12 +376,12 @@ async fn a_source_published_unresolved_is_resolved_once_the_provider_answers() {
     provider.set_outage(true);
     manager.inject_all().await.unwrap();
     assert_eq!(fx.outputs(), tree([("key", "{{ test:user }}")]));
-    assert!(manager.retry_at().is_some());
+    assert!(manager.unfinished());
 
     provider.set_outage(false);
     manager.retry().await.unwrap();
     assert_eq!(fx.outputs(), tree([("key", "admin")]));
-    assert_eq!(manager.retry_at(), None);
+    assert!(!manager.unfinished());
 }
 
 #[tokio::test]
@@ -431,41 +413,28 @@ async fn a_refresh_that_waits_for_the_provider_can_be_stopped() {
 }
 
 #[tokio::test]
-async fn a_later_failed_removal_gets_attempts_of_its_own() {
+async fn a_write_that_waits_for_a_failed_removal_stays_unfinished() {
     let fx = Fixture::new();
-    let first = fx.template("app/first", "{{ test:user }}");
-    let other = fx.template("web/other", "{{ test:pass }}");
-    let mut manager = SecretFileManager::new(
-        fx.config(&["app/=@{root}/templates/app/", "web/=@{root}/templates/web/"]),
-        provider(),
-    )
-    .unwrap();
+    let key = fx.template("app/key", "{{ test:user }}");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["app/=@{root}/templates/app/"]), provider()).unwrap();
     manager.inject_all().await.unwrap();
 
-    // A link in place of an output directory makes every removal in it
-    // fail.
-    let aside = |name: &str| fx.root().join(format!("{name}-aside"));
-    let block = |name: &str| {
-        std::fs::rename(fx.out().join(name), aside(name)).unwrap();
-        std::os::unix::fs::symlink(aside(name), fx.out().join(name)).unwrap();
-    };
+    // A link in place of the directory makes the removal fail.
+    let (dir, aside) = (fx.out().join("app"), fx.root().join("aside"));
+    std::fs::rename(&dir, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &dir).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    manager.handle(&touched([&key])).await.unwrap();
+    std::fs::write(&key, "{{ test:pass }}").unwrap();
+    manager.handle(&touched([&key])).await.unwrap();
+    assert!(manager.unfinished());
 
-    block("app");
-    std::fs::remove_file(&first).unwrap();
-    manager.handle(&touched([&first])).await.unwrap();
-    while manager.retry_at().is_some() {
-        manager.retry().await.unwrap();
-    }
-
-    block("web");
-    std::fs::remove_file(&other).unwrap();
-    manager.handle(&touched([&other])).await.unwrap();
-    assert!(manager.retry_at().is_some());
-
-    std::fs::remove_file(fx.out().join("web")).unwrap();
-    std::fs::rename(aside("web"), fx.out().join("web")).unwrap();
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
     manager.retry().await.unwrap();
-    assert!(!fx.out().join("web/other").exists());
+    assert_eq!(fx.outputs(), tree([("app/key", "hunter2")]));
+    assert!(!manager.unfinished());
 }
 
 #[tokio::test]

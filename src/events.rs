@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 use std::process::ExitStatus;
 use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -61,6 +60,15 @@ impl HandlerError {
     }
 }
 
+/// Whether a batch concerned a handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handled {
+    /// Nothing it reads was touched, so it did nothing.
+    Ignored,
+    /// It acted on the batch, successfully or not.
+    Acted,
+}
+
 /// The primary interface for components that participate in the event loop.
 ///
 /// Implementors of this trait are reactors. They define the scope of
@@ -77,12 +85,12 @@ pub trait EventHandler: Send + Sync {
     /// Reacts to what one quiet period left behind.
     ///
     /// # Errors
-    /// * **Ok(()):** The event was handled (successfully or not), and the reactor
+    /// * **Ok(Handled):** The event was handled (successfully or not), and the reactor
     ///   remains in a valid state to process future events. Transient failures
     ///   should be logged internally and return `Ok`.
     /// * **Err(HandlerError):** The reactor has encountered a fatal, unrecoverable
     ///   state. The event loop should terminate.
-    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError>;
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError>;
 
     /// A future that resolves when the event loop should exit.
     ///
@@ -97,14 +105,15 @@ pub trait EventHandler: Send + Sync {
         Box::pin(future::pending())
     }
 
-    /// When the handler wants [`EventHandler::retry`] called, even if
-    /// nothing changes on disk until then.
-    fn retry_at(&self) -> Option<Instant> {
-        None
+    /// Whether something failed that may succeed later. The event loop then
+    /// calls [`EventHandler::retry`] a few times, even if nothing changes on
+    /// disk.
+    fn unfinished(&self) -> bool {
+        false
     }
 
-    /// Takes up work an earlier call left unfinished. The event loop waits
-    /// for [`EventHandler::retry_at`] itself, so this never has to sleep.
+    /// Takes up whatever is unfinished. The event loop decides when, so this
+    /// never has to sleep.
     async fn retry(&mut self) -> Result<(), HandlerError> {
         Ok(())
     }
@@ -134,7 +143,7 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
         self.inner.watches()
     }
 
-    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
         self.inner.handle(changes).await
     }
 
@@ -154,8 +163,8 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
         })
     }
 
-    fn retry_at(&self) -> Option<Instant> {
-        self.inner.retry_at()
+    fn unfinished(&self) -> bool {
+        self.inner.unfinished()
     }
 
     async fn retry(&mut self) -> Result<(), HandlerError> {

@@ -9,15 +9,17 @@
 
 mod monitor;
 mod reports;
+mod retries;
 
-use crate::events::{EventHandler, FsEventRegistry};
+use crate::events::{EventHandler, FsEventRegistry, Handled};
 use monitor::Monitor;
+use retries::Retries;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use std::{path::PathBuf, str::FromStr};
 use thiserror::Error;
 use tokio::time::{self, Instant};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -47,6 +49,7 @@ pub struct FsWatcher<H: EventHandler> {
     handler: H,
     debounce: Duration,
     events: FsEventRegistry,
+    retries: Retries,
 }
 
 impl<H: EventHandler> FsWatcher<H> {
@@ -59,6 +62,7 @@ impl<H: EventHandler> FsWatcher<H> {
             handler,
             debounce: debounce.into(),
             events: FsEventRegistry::new(),
+            retries: Retries::default(),
         }
     }
 
@@ -69,17 +73,19 @@ impl<H: EventHandler> FsWatcher<H> {
     /// 2. Buffer incoming events.
     /// 3. Wait for the `debounce` duration to pass without new events.
     /// 4. Flush the coalesced events to `handler.handle()`.
-    /// 5. Call `handler.retry()` whenever the time it asked for has come.
+    /// 5. Call `handler.retry()` a few times while the handler is unfinished.
     ///
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
         let mut monitor = Monitor::new(&self.handler.watches())?;
+        if self.handler.unfinished() {
+            self.retries.restart();
+        }
 
         loop {
             debug!("waiting for fs event");
             let exit = self.handler.wait();
-            let retry = reached(self.handler.retry_at());
 
             let event = tokio::select! {
                 res = exit => {
@@ -97,8 +103,8 @@ impl<H: EventHandler> FsWatcher<H> {
                         None => return Err(WatchError::Disconnected),
                     }
                 }
-                () = retry => {
-                    self.handler.retry().await?;
+                () = self.retries.next() => {
+                    self.retry().await?;
                     continue;
                 }
             };
@@ -171,16 +177,22 @@ impl<H: EventHandler> FsWatcher<H> {
         );
 
         monitor.follow(&changes).await;
-        self.handler.handle(&changes).await?;
+        match self.handler.handle(&changes).await? {
+            Handled::Ignored => {}
+            Handled::Acted if self.handler.unfinished() => self.retries.restart(),
+            Handled::Acted => self.retries.stop(),
+        }
         Ok(())
     }
-}
 
-/// Never completes without a deadline.
-async fn reached(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => time::sleep_until(deadline).await,
-        None => std::future::pending().await,
+    async fn retry(&mut self) -> Result<(), WatchError> {
+        self.handler.retry().await?;
+        if !self.handler.unfinished() {
+            self.retries.stop();
+        } else if !self.retries.advance() {
+            error!("the last attempt failed too; nothing is tried again until a source changes");
+        }
+        Ok(())
     }
 }
 
@@ -243,60 +255,100 @@ impl Default for DebounceDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{Changes, HandlerError, StoppableHandler, Watches};
+    use crate::events::{Changes, FsEvent, HandlerError, StoppableHandler, Watches};
+    use crate::path::AbsolutePath;
     use async_trait::async_trait;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
-    /// Asks to be called back twice in quick succession, then stops the
-    /// loop while its third call is an hour away.
-    struct CalledBack {
-        calls: Arc<AtomicUsize>,
-        stop: CancellationToken,
+    /// Never finishes. Records when it was asked to try again.
+    struct Stuck {
+        reads: AbsolutePath,
+        asked: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Stuck {
+        fn new() -> (Self, Arc<Mutex<Vec<Instant>>>) {
+            let asked = Arc::default();
+            let stuck = Self {
+                reads: AbsolutePath::new("/read"),
+                asked: Arc::clone(&asked),
+            };
+            (stuck, asked)
+        }
     }
 
     #[async_trait]
-    impl EventHandler for CalledBack {
+    impl EventHandler for Stuck {
         fn watches(&self) -> Watches {
             Watches::default()
         }
 
-        async fn handle(&mut self, _: &Changes) -> Result<(), HandlerError> {
-            Ok(())
+        async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+            Ok(if changes.affects(|path| *path == self.reads) {
+                Handled::Acted
+            } else {
+                Handled::Ignored
+            })
         }
 
-        fn retry_at(&self) -> Option<Instant> {
-            let wait = if self.calls.load(Ordering::SeqCst) < 2 {
-                Duration::from_millis(5)
-            } else {
-                Duration::from_secs(3600)
-            };
-            Some(Instant::now() + wait)
+        fn unfinished(&self) -> bool {
+            true
         }
 
         async fn retry(&mut self) -> Result<(), HandlerError> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                self.stop.cancel();
-            }
+            self.asked.lock().unwrap().push(Instant::now());
             Ok(())
         }
     }
 
-    #[tokio::test]
-    async fn a_handler_is_called_back_when_it_asks_and_can_be_stopped_while_it_waits() {
-        let (calls, stop) = (Arc::new(AtomicUsize::new(0)), CancellationToken::new());
-        let handler = CalledBack {
-            calls: calls.clone(),
-            stop: stop.clone(),
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_handler_is_asked_a_few_times_and_can_be_stopped() {
+        let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
+        let started = Instant::now();
+        let watcher = FsWatcher::new(Duration::ZERO, StoppableHandler::new(handler, stop.clone()));
+
+        let hour = async {
+            time::sleep(Duration::from_secs(3600)).await;
+            stop.cancel();
         };
-        let watcher = FsWatcher::new(Duration::ZERO, StoppableHandler::new(handler, stop));
+        assert!(tokio::join!(watcher.run(), hour).0.is_ok());
 
-        let stopped = time::timeout(Duration::from_secs(5), watcher.run())
-            .await
-            .expect("an hour's wait does not hold up the stop");
+        let asked = asked.lock().unwrap();
+        let after = asked.iter().map(|at| (*at - started).as_secs());
+        assert_eq!(after.collect::<Vec<_>>(), [1, 11, 71, 671]);
+    }
 
-        assert!(stopped.is_ok());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    #[tokio::test(start_paused = true)]
+    async fn only_a_batch_the_handler_acted_on_grants_further_attempts() {
+        let mut watcher = FsWatcher::new(Duration::ZERO, Stuck::new().0);
+        let mut monitor = Monitor::new(&Watches::default()).unwrap();
+        watcher.retries.restart();
+        while watcher.retries.advance() {}
+        let due = async |watcher: &FsWatcher<Stuck>| {
+            let soon = Duration::from_secs(1);
+            time::timeout(soon, watcher.retries.next()).await.is_ok()
+        };
+
+        for (path, granted) in [("/unread", false), ("/read", true)] {
+            let changed = FsEvent::Changed(AbsolutePath::new(path));
+            watcher.events.register(changed);
+            watcher.flush_events(&mut monitor).await.unwrap();
+            assert_eq!(due(&watcher).await, granted, "{path}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_that_keep_coming_do_not_put_an_attempt_off() {
+        let mut retries = Retries::default();
+        let started = Instant::now();
+        retries.restart();
+        for _ in 0..2 {
+            time::advance(Duration::from_millis(600)).await;
+            retries.restart();
+        }
+
+        retries.next().await;
+        assert_eq!(started.elapsed().as_secs(), 1);
     }
 }

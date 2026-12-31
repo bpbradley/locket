@@ -6,10 +6,9 @@
 //! and restarts the child process when relevant changes occur.
 
 use crate::{
-    attempts::{Attempts, RETRIES},
     binding::EnvKey,
     env::{EnvError, EnvManager},
-    events::{Changes, EventHandler, HandlerError, Watches},
+    events::{Changes, EventHandler, Handled, HandlerError, Watches},
     provider::ProviderError,
 };
 use async_trait::async_trait;
@@ -33,7 +32,6 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Errors specific to process lifecycle management.
@@ -196,8 +194,8 @@ pub struct ProcessManager {
     env: EnvManager,
     cmd: ShellCommand,
     env_hash: u64,
-    /// At an environment that could not be resolved again.
-    attempts: Attempts,
+    /// Whether the env files changed and could not be resolved since.
+    stale: bool,
     state: ProcessState,
     /// Saved terminal state (for restoring TTY after child exit).
     termios: Option<Mutex<Termios>>,
@@ -221,7 +219,7 @@ impl ProcessManager {
             env,
             cmd,
             env_hash: 0,
-            attempts: Attempts::default(),
+            stale: false,
             state: ProcessState::Idle,
             termios,
             interactive,
@@ -379,17 +377,10 @@ impl ProcessManager {
             }
             Err(e) => {
                 error!("Failed to reload environment: {}", e);
-                self.attempts.schedule();
-                if self.attempts.exhausted() {
-                    error!(
-                        attempts = RETRIES.len(),
-                        "the command keeps the environment it has until a source changes"
-                    );
-                }
                 return;
             }
         };
-        self.attempts = Attempts::default();
+        self.stale = false;
 
         let new_hash = Self::hash_env(&resolved);
         if new_hash == self.env_hash {
@@ -503,22 +494,23 @@ impl EventHandler for ProcessManager {
         watches
     }
 
-    async fn handle(&mut self, changes: &Changes) -> Result<(), HandlerError> {
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
         if !changes.affects(|path| self.env.tracks(path)) {
-            return Ok(());
+            return Ok(Handled::Ignored);
         }
-        self.attempts = Attempts::default();
+        self.stale = true;
         self.refresh().await;
-        Ok(())
+        Ok(Handled::Acted)
     }
 
-    fn retry_at(&self) -> Option<Instant> {
-        self.attempts.due()
+    fn unfinished(&self) -> bool {
+        self.stale
     }
 
     async fn retry(&mut self) -> Result<(), HandlerError> {
-        self.attempts.spend();
-        self.refresh().await;
+        if self.stale {
+            self.refresh().await;
+        }
         Ok(())
     }
 
