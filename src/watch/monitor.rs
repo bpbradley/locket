@@ -47,7 +47,12 @@ impl Role {
                 Self::Above | Self::Directory(_) => path.is_dir(),
                 Self::File => path.is_file(),
             }),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && !path.ancestors().any(Path::is_symlink) =>
+            {
+                Err(error)
+            }
             Ok(_) | Err(_) => Ok(false),
         }
     }
@@ -207,8 +212,9 @@ impl Monitor {
             for tree in scope.trees() {
                 self.watch_files_again(tree);
             }
-            return;
         }
+        // Also after a full walk. That does not find a file in a directory that
+        // cannot be listed.
         for touched in changes.outermost() {
             for (path, role) in scope.within(touched) {
                 self.watch_again(path, role);

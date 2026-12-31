@@ -369,3 +369,40 @@ async fn a_tree_that_cannot_be_looked_up_for_a_while_stays_watched() {
 
     assert!(watched.hears("above/other/new").await);
 }
+
+#[tokio::test]
+async fn a_file_is_watched_although_its_directory_cannot_be_listed() {
+    let fx = Fixture::new();
+    fx.write("tree/closed/file", "");
+    let alias = fx.write("alias", "");
+    let mut watched = Watched::new(fx, &["tree"], &[]);
+
+    let (closed, late) = (watched.path("tree/closed"), watched.path("tree/late"));
+    allow(&closed, 0o300);
+    fs::DirBuilder::new().mode(0o300).create(&late).unwrap();
+    watched.settle().await;
+    fs::hard_link(alias, closed.join("new")).unwrap();
+    let heard = watched.hears_through("alias", "tree/closed/new").await;
+    allow(&closed, 0o700);
+
+    assert!(heard);
+}
+
+#[tokio::test]
+async fn a_link_to_where_nobody_may_look_is_not_tried_again() {
+    for replaced in ["above/tree", "above"] {
+        let fx = Fixture::new();
+        fx.write("above/tree/file", "");
+        fx.write("elsewhere/file", "");
+        let mut watched = Watched::new(fx, &["above/tree"], &[]);
+
+        let elsewhere = watched.path("elsewhere");
+        allow(&elsewhere, 0o600);
+        watched.rename(replaced, "aside");
+        symlink(elsewhere.join("file"), watched.path(replaced)).unwrap();
+        watched.settle().await;
+        allow(&elsewhere, 0o700);
+
+        assert!(!watched.monitor.incomplete, "{replaced}");
+    }
+}
