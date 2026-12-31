@@ -6,7 +6,7 @@ use crate::testing::Fixture;
 use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -310,4 +310,20 @@ async fn entries_nobody_asked_about_are_not_reported() {
 
     assert_eq!(watched.settle().await, BTreeSet::new());
     assert!(watched.hears("dir/file").await);
+}
+
+#[tokio::test]
+async fn a_directory_that_can_only_be_watched_later_is_watched_then() {
+    let fx = Fixture::new();
+    fx.write("tree/file", "");
+    let mut watched = Watched::new(fx, &["tree"], &[]);
+
+    let late = watched.path("tree/late");
+    let allow = |mode| fs::set_permissions(&late, fs::Permissions::from_mode(mode)).unwrap();
+    fs::DirBuilder::new().mode(0o300).create(&late).unwrap();
+    watched.settle().await;
+    allow(0o700);
+
+    assert!(watched.hears("tree/file").await);
+    assert!(watched.hears("tree/late/file").await);
 }

@@ -113,8 +113,9 @@ impl Reports {
         self.queue.recv().await
     }
 
-    /// What the monitor could not do beneath a directory it was asked to
-    /// watch. It has said so by the time the request is answered.
+    /// What the monitor could not do beneath a directory it watches, since
+    /// this was last asked. What goes wrong while it takes a request to
+    /// watch one is known by the time the request is answered.
     pub(super) fn failure(&self) -> Option<notify::Error> {
         self.gaps.take_failure()
     }

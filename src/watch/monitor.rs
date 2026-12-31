@@ -195,6 +195,12 @@ impl Monitor {
             }
             return;
         }
+        // What kept a directory from being watched may have resolved.
+        if self.reports.failure().is_some() {
+            for tree in scope.trees() {
+                self.watch_again(tree, Role::Directory(Depth::Recursive));
+            }
+        }
         for touched in changes.touched() {
             for (path, role) in scope.within(touched) {
                 self.watch_again(path, role);
