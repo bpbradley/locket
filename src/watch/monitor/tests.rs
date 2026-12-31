@@ -100,6 +100,10 @@ impl Watched {
     }
 }
 
+fn allow(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 #[tokio::test]
 async fn what_moved_away_and_came_back_is_watched() {
     for apart in [false, true] {
@@ -316,14 +320,52 @@ async fn entries_nobody_asked_about_are_not_reported() {
 async fn a_directory_that_can_only_be_watched_later_is_watched_then() {
     let fx = Fixture::new();
     fx.write("tree/file", "");
+    let alias = fx.write("alias", "");
     let mut watched = Watched::new(fx, &["tree"], &[]);
 
     let late = watched.path("tree/late");
-    let allow = |mode| fs::set_permissions(&late, fs::Permissions::from_mode(mode)).unwrap();
     fs::DirBuilder::new().mode(0o300).create(&late).unwrap();
+    fs::hard_link(alias, late.join("file")).unwrap();
     watched.settle().await;
-    allow(0o700);
+    allow(&late, 0o700);
 
     assert!(watched.hears("tree/file").await);
-    assert!(watched.hears("tree/late/file").await);
+    assert!(watched.hears_through("alias", "tree/late/file").await);
+    assert!(watched.hears("tree/late/new").await);
+}
+
+#[tokio::test]
+async fn a_tree_that_comes_back_unreadable_is_watched_later() {
+    let fx = Fixture::new();
+    fx.write("tree/file", "");
+    fx.write("other/file", "");
+    let mut watched = Watched::new(fx, &["tree", "other"], &[]);
+
+    let tree = watched.path("tree");
+    fs::remove_dir_all(&tree).unwrap();
+    fs::DirBuilder::new().mode(0o300).create(&tree).unwrap();
+    watched.settle().await;
+    allow(&tree, 0o700);
+
+    assert!(watched.hears("other/file").await);
+    assert!(watched.hears("tree/file").await);
+}
+
+#[tokio::test]
+async fn a_tree_that_cannot_be_looked_up_for_a_while_stays_watched() {
+    let fx = Fixture::new();
+    fx.write("tree/file", "");
+    fx.write("above/other/file", "");
+    let mut watched = Watched::new(fx, &["tree", "above/other"], &[]);
+
+    let (late, above) = (watched.path("tree/late"), watched.path("above"));
+    fs::DirBuilder::new().mode(0o300).create(&late).unwrap();
+    allow(&above, 0o600);
+    watched.settle().await;
+    allow(&late, 0o700);
+    watched.fx.write("tree/file", "edited");
+    watched.settle().await;
+    allow(&above, 0o700);
+
+    assert!(watched.hears("above/other/new").await);
 }

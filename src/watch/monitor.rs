@@ -7,6 +7,7 @@ use crate::events::{Changes, Depth, FsEvent, Watches};
 use crate::path::AbsolutePath;
 use notify::{Config, RecommendedWatcher, RecursiveMode, WatchPathConfig, Watcher};
 use std::collections::BTreeMap;
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,12 +38,18 @@ impl Role {
 
     /// Whether `path` holds what this role is about. What is reached
     /// through a link belongs to another path.
-    fn fits(self, path: &Path) -> bool {
-        std::fs::canonicalize(path).is_ok_and(|found| found == path)
-            && match self {
+    ///
+    /// # Errors
+    /// The path may not be looked up, so what it holds is not known.
+    fn fits(self, path: &Path) -> io::Result<bool> {
+        match std::fs::canonicalize(path) {
+            Ok(found) if found == path => Ok(match self {
                 Self::Above | Self::Directory(_) => path.is_dir(),
                 Self::File => path.is_file(),
-            }
+            }),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+            Ok(_) | Err(_) => Ok(false),
+        }
     }
 
     fn mode(self) -> RecursiveMode {
@@ -112,6 +119,9 @@ pub(super) struct Monitor {
     watcher: RecommendedWatcher,
     reports: Reports,
     scope: Arc<Scope>,
+    /// Whether a directory could not be watched. Nothing reports when it
+    /// can be, so every batch tries again until it is.
+    incomplete: bool,
 }
 
 impl Monitor {
@@ -124,6 +134,7 @@ impl Monitor {
             watcher,
             reports,
             scope,
+            incomplete: false,
         };
         monitor.start()?;
         Ok(monitor)
@@ -187,6 +198,9 @@ impl Monitor {
         let scope = Arc::clone(&self.scope);
         if changes.everything() {
             self.reconnect().await;
+        }
+        self.incomplete |= self.reports.failure().is_some();
+        if std::mem::take(&mut self.incomplete) || changes.everything() {
             for (path, role) in scope.iter() {
                 self.watch_again(path, role);
             }
@@ -194,12 +208,6 @@ impl Monitor {
                 self.watch_files_again(tree);
             }
             return;
-        }
-        // What kept a directory from being watched may have resolved.
-        if self.reports.failure().is_some() {
-            for tree in scope.trees() {
-                self.watch_again(tree, Role::Directory(Depth::Recursive));
-            }
         }
         for touched in changes.outermost() {
             for (path, role) in scope.within(touched) {
@@ -239,6 +247,7 @@ impl Monitor {
             (Ok(()), _) => {}
             (Err(error), Role::Directory(_)) => {
                 warn!(?path, %error, "could not watch a directory again");
+                self.incomplete = true;
             }
             (Err(error), Role::Above | Role::File) => {
                 debug!(?path, %error, "could not watch a path again");
@@ -272,12 +281,13 @@ impl Monitor {
     }
 
     /// Watches `path` as long as something fitting is there. When there is
-    /// not, the directory above reports what comes.
+    /// not, the directory above reports what comes. A path that may not be
+    /// looked up keeps the watch it has.
     fn watch(&mut self, path: &Path, role: Role) -> notify::Result<()> {
         if !role.is_watched() {
             return Ok(());
         }
-        if !role.fits(path) {
+        if !role.fits(path)? {
             let _ = self.watcher.unwatch(path);
             return Ok(());
         }
