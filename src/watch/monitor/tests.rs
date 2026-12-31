@@ -60,7 +60,7 @@ impl Watched {
             let changes: Changes = batch.into_iter().collect();
             self.lost |= changes.everything();
             named.extend(changes.touched().map(|path| path.to_path_buf()));
-            self.monitor.follow(&changes).await;
+            self.monitor.follow(changes).await;
         }
     }
 
@@ -275,7 +275,7 @@ async fn registering_a_tree_of_many_directories_loses_no_reports() {
     watched.settle().await;
     watched
         .monitor
-        .follow(&[FsEvent::Overflow].into_iter().collect())
+        .follow([FsEvent::Overflow].into_iter().collect())
         .await;
 
     assert!(watched.hears("app/199/19999/file").await);

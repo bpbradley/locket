@@ -172,6 +172,7 @@ fn serialization_reads_back_as_the_same_binding() {
             file("/=@/tpl/root"),
             file("@/tpl/key=odd.pem"),
             structured("literal", "@not a path"),
+            structured("spaced-literal", " @not a path"),
             structured("a=b", "text"),
             structured("@handle", "text"),
             structured("a{{b", "text"),
@@ -192,7 +193,7 @@ fn serialization_reads_back_as_the_same_binding() {
     assert_eq!(
         as_text,
         [
-            true, true, true, true, true, true, false, false, false, false
+            true, true, true, true, true, true, false, false, false, false, false
         ],
         "shorthand is kept wherever it reads back unchanged: {json}"
     );

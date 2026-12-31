@@ -4,8 +4,8 @@
 //! since a value can be inline secret text.
 
 use super::{
-    Binding, BindingError, Dest, EnvSecret, Secret, Source, parse_env_file, shorthand_keeps,
-    source_path,
+    Binding, BindingError, Dest, EnvSecret, Secret, Source, disk_path, parse_env_file,
+    shorthand_keeps, source_path,
 };
 use crate::source::SourcePath;
 use serde::de::{self, IgnoredAny};
@@ -154,7 +154,7 @@ impl<D: Dest> Serialize for Secret<D> {
             Source::Inline(text) => ("template", text.as_str(), ""),
             Source::Disk(path) => ("file", utf8(path)?, "@"),
         };
-        let reads_back = shorthand_keeps(&dst) && (field == "file" || !value.starts_with('@'));
+        let reads_back = shorthand_keeps(&dst) && (field == "file" || disk_path(value).is_none());
 
         if reads_back {
             serializer.collect_str(&format_args!("{dst}={sigil}{value}"))

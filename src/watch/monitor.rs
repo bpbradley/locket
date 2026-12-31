@@ -195,17 +195,20 @@ impl Monitor {
     /// replaced or brought back.
     ///
     /// This comes before anyone looks at what changed, so nothing written
-    /// after that look goes unreported.
-    pub(super) async fn follow(&mut self, changes: &Changes) {
+    /// after that look goes unreported. Returns what to look at: everything
+    /// once a directory that went unwatched is watched again, since nothing
+    /// was reported from it meanwhile.
+    pub(super) async fn follow(&mut self, changes: Changes) -> Changes {
         if !FOLLOWS_MOVES {
-            return;
+            return changes;
         }
         let scope = Arc::clone(&self.scope);
         if changes.everything() {
             self.reconnect().await;
         }
-        self.incomplete |= self.reports.failure().is_some();
-        if std::mem::take(&mut self.incomplete) || changes.everything() {
+        let was_incomplete = std::mem::take(&mut self.incomplete);
+        let refused = self.reports.failure().is_some();
+        if was_incomplete || refused || changes.everything() {
             for (path, role) in scope.iter() {
                 self.watch_again(path, role);
             }
@@ -225,6 +228,13 @@ impl Monitor {
             if scope.is_in_tree(touched) {
                 self.watch_files_again(touched);
             }
+        }
+
+        self.incomplete |= self.reports.failure().is_some();
+        if was_incomplete && !self.incomplete {
+            Changes::from_iter([FsEvent::Overflow])
+        } else {
+            changes
         }
     }
 

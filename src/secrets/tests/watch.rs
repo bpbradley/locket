@@ -503,3 +503,31 @@ async fn a_source_that_went_with_its_directory_is_gone_even_if_the_new_one_canno
 
     assert!(fx.outputs().is_empty());
 }
+
+#[tokio::test]
+async fn what_happened_in_a_directory_while_it_went_unwatched_is_made_up_for() {
+    let fx = Fixture::new();
+    let gone = fx.template("app/sub/gone", "gone");
+    let sibling = fx.template("app/sibling", "one");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    let out = fx.out();
+    let sub = gone.parent().unwrap();
+    let allow = |mode| std::fs::set_permissions(sub, Permissions::from_mode(mode)).unwrap();
+    watched(manager, async {
+        std::fs::rename(sub, fx.root().join("aside")).unwrap();
+        std::fs::create_dir(sub).unwrap();
+        allow(0o300);
+        std::fs::write(&sibling, "two").unwrap();
+        wait_for_content(&out.join("sibling"), Some("two")).await;
+        fx.template("app/sub/new", "new");
+        allow(0o700);
+
+        std::fs::write(&sibling, "three").unwrap();
+        wait_for_content(&out.join("sub/new"), Some("new")).await;
+        wait_for_content(&out.join("sub/gone"), None).await;
+    })
+    .await;
+}

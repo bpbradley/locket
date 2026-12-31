@@ -12,19 +12,16 @@ A source can be:
 - A file on disk containing secret templates (`@/path/to/file.yaml`)
 - A directory on disk containing template files (`@/path/to/dir/`, file destinations only)
 
-Whitespace around the destination is ignored. The source is used exactly as written.
-A relative path after `@` is resolved against the working directory of the process, even when it is written in a TOML file stored elsewhere.
-
 ## File destinations (`inject`, `exec`, `volume`)
 
-Relative destinations are placed inside `--out` (shown as `$out` below, default `/run/secrets/locket`).
+Relative destinations are placed inside `--out` (shown as `$out` below, default `/run/secrets/locket` on Linux).
 
 | Binding | Result |
 | :--- | :--- |
 | `db_pass={{ op://.. }}` | `$out/db_pass` |
 | `db/db_pass={{ op://.. }}` | `$out/db/db_pass`, parent directories created |
 | `/abs/path/key={{ op://.. }}` | exact file at `/abs/path/key` |
-| `auth_key=@/tpl/key.pem` | `$out/auth_key`, read from disk and watched |
+| `auth_key=@/tpl/key.pem` | `$out/auth_key`, read from disk |
 | `certs/=@/tpl/key.pem` | `$out/certs/key.pem` (file placed inside directory, keeps its name) |
 | `app/=@/tpl/app/` | directory tree written under `$out/app/` |
 | `/run/secrets/app/=@/tpl/app/` | directory tree written under `/run/secrets/app/` |
@@ -33,16 +30,16 @@ Relative destinations are placed inside `--out` (shown as `$out` below, default 
 
 Rules:
 
-1. A trailing `/` on the destination means a directory. If the source is a directory, the destination is always treated as a directory either way.
-2. Files and directories on disk must exist at startup. Relative destinations cannot contain `..` and always stay inside `$out`.
-3. An inline template cannot target a directory (there is no filename to use) and cannot omit its destination.
-4. A file or directory on disk can be bound to more than one destination. It is read once, and every destination gets the same content.
-5. When bindings overlap, a binding for a specific file beats a directory binding, and a more specific directory source beats a parent directory.
-6. A destination can never overwrite a source. It cannot be a source file, sit inside a source directory, or contain one.
+1. A trailing `/` on the destination means a directory. A directory source always fills a directory, with or without the `/`.
+2. An inline template needs a file name, so its destination cannot be a directory.
+3. Files and directories on disk must exist when secrets are first injected.
+4. Relative destinations always stay inside `$out` and cannot contain `..`.
+5. A source can be bound to more than one destination. If a file or subdirectory of a bound directory has its own binding, it goes only where that binding says.
+6. Two different bindings cannot write the same file. That is an error.
 
 ## Environment destinations (`exec`, `compose`)
 
-The destination is a POSIX environment variable name. Directory sources are not supported here.
+The destination is an environment variable name. Set these with `--env`, `LOCKET_ENV`, or `env` in TOML. Directory sources are not supported here.
 
 | Binding | Result |
 | :--- | :--- |
@@ -52,7 +49,10 @@ The destination is a POSIX environment variable name. Directory sources are not 
 
 `--env-file /path/.env` also reads a dotenv file.
 
-When a variable is set more than once, the last input applied wins. `--env-file` files apply first, then dotenv files given as `@/path/.env`, then named bindings (`KEY=...`). Within each of these, configuration files apply before flags, and flags apply as written.
+When a variable is set more than once:
+
+1. Named bindings (`KEY=...`) win over dotenv files given as `@/path/.env`, which win over `--env-file` files.
+2. Within each of these, flags and environment variables win over configuration files, and later entries win over earlier ones.
 
 ## Examples
 
@@ -66,7 +66,7 @@ locket inject --secret "db/db_pass={{ op://.. }}" --secret "app/=@/tpl/app/"
 
 ### Environment variable
 
-Use one binding per line. A template that spans several lines needs the flag or a TOML file.
+Use one binding per line. A template that spans several lines needs the flag or a TOML file. If the flag is also given, it replaces the whole variable.
 
 ```yaml
 environment:
@@ -95,7 +95,7 @@ db_pass = "{{ op://.. }}"
 "certs/" = "@/tpl/cert.pem"
 ```
 
-A structured entry takes `dst` (optional when using `file`) and exactly one of `template` or `file`. `template` is always treated as literal text with no `@` handling, which makes it useful when a value starts with `@` or a destination contains `=`.
+A structured entry takes `dst` and either `template` (inline text) or `file` (a path, without the `@`). With `file`, `dst` is optional. Use `template` for text that itself starts with `@`.
 
 ### Volume `driver_opts`
 
@@ -106,4 +106,4 @@ driver_opts:
   secret.db/db_pass: "{{ op://.. }}"
 ```
 
-Destinations are relative to the volume root.
+Destinations are relative to the volume root and cannot be absolute.

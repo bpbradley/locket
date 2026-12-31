@@ -106,14 +106,13 @@ impl<H: EventHandler> FsWatcher<H> {
 
     /// Hands the batch to the handler.
     async fn flush(&mut self, monitor: &mut Monitor) -> Result<(), WatchError> {
-        let changes = self.batch.take();
+        let changes = monitor.follow(self.batch.take()).await;
         debug!(
             count = changes.touched().count(),
             everything = changes.everything(),
             "processing batched fs events"
         );
 
-        monitor.follow(&changes).await;
         match self.handler.handle(&changes).await? {
             Handled::Ignored => {}
             Handled::Acted if self.handler.unfinished() => self.retries.restart(),

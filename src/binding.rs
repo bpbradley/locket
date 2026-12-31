@@ -21,9 +21,9 @@
 //! Env context uses the same idea with an env var name as the
 //! destination, and an anonymous `@/path/.env` meaning a dotenv file.
 //!
-//! The destination is trimmed. The source is taken exactly as written:
-//! only a `@` directly after the `=` selects a disk source, and inline
-//! text keeps its leading and trailing whitespace.
+//! The destination is trimmed. A source whose first character other than
+//! whitespace is a `@` is a disk source. Any other is inline text and is
+//! taken exactly as written, with its leading and trailing whitespace.
 //!
 //! Parsing never touches the disk. A disk source is kept as the
 //! [`SourcePath`] that was written, and is looked up when a plan is built.
@@ -129,9 +129,14 @@ pub enum Source {
     Disk(SourcePath),
 }
 
+/// The path in the text of a disk source.
+fn disk_path(source: &str) -> Option<&str> {
+    source.trim_start().strip_prefix('@')
+}
+
 impl Source {
     fn parse(s: &str) -> Result<Self, BindingError> {
-        match s.strip_prefix('@') {
+        match disk_path(s) {
             Some(path) => source_path(path).map(Self::Disk),
             None if s.is_empty() => Err(BindingError::EmptySource),
             None => Ok(Self::Inline(s.to_string())),

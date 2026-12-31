@@ -46,14 +46,14 @@ fn disk_sources_are_kept_as_written_without_touching_the_disk() {
 }
 
 #[test]
-fn only_the_destination_is_trimmed() {
+fn whitespace_is_ignored_around_a_destination_and_before_an_at_sign() {
     let secret = file("  db_pass  = {{ bao://x }} \n");
     let (dst, src) = bound(&secret);
     assert_eq!(dst.to_string(), "db_pass");
     assert_eq!(src, &inline(" {{ bao://x }} \n"));
 
     assert_eq!(bound(&file("key=@/path")).1, &disk("/path"));
-    assert_eq!(bound(&file("key= @/path")).1, &inline(" @/path"));
+    assert_eq!(bound(&file("key= @/path")).1, &disk("/path"));
     assert_eq!(bound(&file("key= ")).1, &inline(" "));
     assert_eq!(bound(&file("key=text  ")).1, &inline("text  "));
 }
