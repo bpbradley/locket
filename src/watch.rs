@@ -94,11 +94,12 @@ impl<H: EventHandler> FsWatcher<H> {
                     info!("handler exit signal received");
                     return Ok(self.handler);
                 }
-                () = self.retries.next() => self.retry().await?,
                 () = self.batch.complete() => self.flush(&mut monitor).await?,
                 report = monitor.next() => {
                     self.batch.add(report.ok_or(WatchError::Disconnected)?);
                 }
+                // What still changes may be half written.
+                () = self.retries.next(), if self.batch.is_empty() => self.retry().await?,
             }
         }
     }
@@ -256,22 +257,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_attempt_does_not_wait_for_a_quiet_period_to_end() {
+    async fn an_attempt_waits_until_nothing_changes_any_more() {
         let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
         let handler = StoppableHandler::new(handler, stop.clone());
         let mut watcher = FsWatcher::new(Duration::from_secs(5), handler);
         let started = Instant::now();
-        watcher.batch.add(FsEvent::Overflow);
+        watcher
+            .batch
+            .add(FsEvent::Changed(AbsolutePath::new("/unread")));
 
-        let before_it_ends = async {
-            time::sleep(Duration::from_secs(4)).await;
+        let a_while = async {
+            time::sleep(Duration::from_secs(10)).await;
             stop.cancel();
         };
-        assert!(tokio::join!(watcher.run(), before_it_ends).0.is_ok());
+        assert!(tokio::join!(watcher.run(), a_while).0.is_ok());
 
         let asked = asked.lock().unwrap();
         let after = asked.iter().map(|at| (*at - started).as_secs());
-        assert_eq!(after.collect::<Vec<_>>(), [1]);
+        assert_eq!(after.collect::<Vec<_>>(), [5]);
     }
 
     #[tokio::test(start_paused = true)]

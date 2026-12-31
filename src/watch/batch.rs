@@ -28,6 +28,10 @@ impl Batch {
         self.complete_at = Some(Instant::now() + self.quiet);
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.complete_at.is_none()
+    }
+
     /// Completes when the batch does, and never while it is empty.
     pub(super) async fn complete(&self) {
         reached(self.complete_at).await;
