@@ -197,7 +197,7 @@ impl EventHandler for SecretFileManager {
         } else {
             let routes = self.registry.routes();
             let affected: Vec<AbsolutePath> = changes
-                .touched()
+                .outermost()
                 .flat_map(|path| routes.affected_by(path.clone()))
                 .collect();
             // A watched directory also reports files that no route reads.

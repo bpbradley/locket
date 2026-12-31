@@ -201,7 +201,7 @@ impl Monitor {
                 self.watch_again(tree, Role::Directory(Depth::Recursive));
             }
         }
-        for touched in changes.touched() {
+        for touched in changes.outermost() {
             for (path, role) in scope.within(touched) {
                 self.watch_again(path, role);
                 if role == Role::Directory(Depth::Recursive) {

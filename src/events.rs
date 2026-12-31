@@ -199,6 +199,21 @@ impl Changes {
         self.touched.iter()
     }
 
+    /// The touched paths that are not beneath another one. Enough for
+    /// whoever looks at a path together with everything beneath it.
+    pub fn outermost(&self) -> impl Iterator<Item = &AbsolutePath> {
+        // Paths order by component, so everything beneath a path follows it
+        // directly.
+        let mut top: Option<&AbsolutePath> = None;
+        self.touched.iter().filter(move |path| {
+            let beneath = top.is_some_and(|top| path.starts_with(top));
+            if !beneath {
+                top = Some(path);
+            }
+            !beneath
+        })
+    }
+
     /// Reports were lost, so the touched paths are not all there is.
     pub fn everything(&self) -> bool {
         self.everything
@@ -318,6 +333,16 @@ mod tests {
     fn a_path_stays_touched_whatever_happened_to_it_later() {
         let changes = Changes::from_iter([changed("/a"), changed("/b"), changed("/a")]);
         assert_eq!(touched(&changes), [path("/a"), path("/b")]);
+    }
+
+    #[test]
+    fn what_is_beneath_a_touched_path_is_not_looked_at_twice() {
+        let changes: Changes = ["/a", "/a-b", "/a/b", "/a/b/c", "/d/e", "/d/f/g"]
+            .into_iter()
+            .map(changed)
+            .collect();
+        let outermost: Vec<_> = changes.outermost().cloned().collect();
+        assert_eq!(outermost, ["/a", "/a-b", "/d/e", "/d/f/g"].map(path));
     }
 
     #[test]
