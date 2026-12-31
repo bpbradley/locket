@@ -15,6 +15,7 @@ use crate::secrets::resolve::Resolver;
 use crate::secrets::route::{Route, RouteTable};
 use crate::source::Survey;
 use async_trait::async_trait;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tracing::warn;
 
@@ -191,13 +192,13 @@ impl EventHandler for SecretFileManager {
     }
 
     async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
-        let changed: Vec<AbsolutePath> = if changes.everything() {
+        let changed: BTreeSet<AbsolutePath> = if changes.everything() {
             self.registry.renew();
-            self.sources()
+            self.sources().into_iter().collect()
         } else {
             let routes = self.registry.routes();
-            let affected: Vec<AbsolutePath> = changes
-                .outermost()
+            let affected: BTreeSet<AbsolutePath> = changes
+                .touched()
                 .flat_map(|path| routes.affected_by(path.clone()))
                 .collect();
             // A watched directory also reports files that no route reads.
@@ -207,10 +208,7 @@ impl EventHandler for SecretFileManager {
             affected
         };
 
-        let surveys = tokio::task::spawn_blocking(move || {
-            changed.into_iter().map(Survey::of).collect::<Vec<_>>()
-        })
-        .await;
+        let surveys = tokio::task::spawn_blocking(move || Survey::of_all(changed)).await;
         let surveys = match surveys {
             Ok(surveys) => surveys,
             Err(e) => {

@@ -484,3 +484,22 @@ async fn a_directory_a_tree_route_fills_stays_when_another_route_empties_it() {
     assert!(fx.outputs().is_empty());
     assert!(fx.out().join("inner").is_dir());
 }
+
+#[tokio::test]
+async fn a_source_that_went_with_its_directory_is_gone_even_if_the_new_one_cannot_be_listed() {
+    let fx = Fixture::new();
+    let key = fx.template("app/sub/key", "key");
+    let mut manager =
+        SecretFileManager::new(fx.config(&["@{root}/templates/app/"]), provider()).unwrap();
+    manager.inject_all().await.unwrap();
+
+    let sub = key.parent().unwrap();
+    std::fs::remove_dir_all(sub).unwrap();
+    std::fs::create_dir(sub).unwrap();
+    let allow = |mode| std::fs::set_permissions(sub, Permissions::from_mode(mode)).unwrap();
+    allow(0o300);
+    manager.handle(&touched([sub, &key])).await.unwrap();
+    allow(0o700);
+
+    assert!(fx.outputs().is_empty());
+}

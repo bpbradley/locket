@@ -143,7 +143,7 @@ impl Survey {
         let mut files = BTreeSet::new();
         let mut unseen = Vec::new();
 
-        for entry in WalkDir::new(&root) {
+        for entry in WalkDir::new(&root).follow_root_links(false) {
             match entry {
                 Ok(entry) if entry.file_type().is_file() => {
                     match CanonicalPath::try_new(entry.path()) {
@@ -173,6 +173,20 @@ impl Survey {
         }
     }
 
+    /// Looks at every path. One that the survey before it covers is not
+    /// looked at twice.
+    pub(crate) fn of_all(paths: BTreeSet<AbsolutePath>) -> Vec<Self> {
+        let mut surveys: Vec<Self> = Vec::new();
+        // Paths order by component, so everything beneath a path follows it
+        // directly.
+        for path in paths {
+            if !surveys.last().is_some_and(|last| last.covers(&path)) {
+                surveys.push(Self::of(path));
+            }
+        }
+        surveys
+    }
+
     pub(crate) fn files(&self) -> &BTreeSet<CanonicalPath> {
         &self.files
     }
@@ -181,12 +195,15 @@ impl Survey {
         &self.unseen
     }
 
-    /// Whether `path` was found missing. A path that could not be looked at
-    /// is not known to be missing.
+    /// Whether this tells if a file is at `path`. It does not for what could
+    /// not be looked at.
+    fn covers(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) && !self.unseen.iter().any(|hidden| path.starts_with(hidden))
+    }
+
+    /// Whether `path` was found missing.
     pub(crate) fn rules_out(&self, path: &Path) -> bool {
-        path.starts_with(&self.root)
-            && !self.files.contains(path)
-            && !self.unseen.iter().any(|hidden| path.starts_with(hidden))
+        self.covers(path) && !self.files.contains(path)
     }
 }
 
@@ -257,6 +274,8 @@ pub(crate) fn read(path: &CanonicalPath, limit: MemSize) -> Result<String, Secre
 mod tests {
     use super::*;
     use crate::testing::Fixture;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
 
     fn canonical(path: &std::path::Path) -> CanonicalPath {
         CanonicalPath::try_new(path).unwrap()
@@ -321,6 +340,23 @@ mod tests {
             read(&path, MemSize::MAX),
             Err(SecretError::NotRegularFile(_))
         ));
+    }
+
+    #[test]
+    fn what_a_link_leads_to_is_not_looked_at() {
+        let fx = Fixture::new();
+        let elsewhere = fx.root().join("elsewhere");
+        let link = AbsolutePath::new(fx.root().join("link"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let allow =
+            |mode| std::fs::set_permissions(&elsewhere, Permissions::from_mode(mode)).unwrap();
+
+        allow(0o300);
+        let survey = Survey::of(link);
+        allow(0o700);
+
+        assert!(survey.unseen().is_empty());
     }
 
     #[test]
