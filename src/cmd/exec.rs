@@ -51,7 +51,13 @@ pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
 
     let interactive = config.interactive.unwrap_or(!config.watch);
     let command = config.cmd;
-    let mut process = ProcessManager::new(env_manager, command, interactive, config.timeout);
+    let mut process = ProcessManager::new(
+        env_manager,
+        command,
+        interactive,
+        config.timeout,
+        stop.clone(),
+    );
 
     let mut files = SecretFileManager::from_plan(plan, provider);
 
@@ -150,6 +156,7 @@ mod tests {
             ShellCommand::new("sh".into(), vec!["-c".into(), record_start]),
             false,
             Duration::from_secs(5),
+            CancellationToken::new(),
         );
         process.start().await.unwrap();
         wait_for_content(&starts, Some("1\n")).await;

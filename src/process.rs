@@ -32,6 +32,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 /// Errors specific to process lifecycle management.
@@ -201,6 +202,8 @@ pub struct ProcessManager {
     termios: Option<Mutex<Termios>>,
     interactive: bool,
     timeout: Duration,
+    /// No child is started once this is cancelled.
+    stopping: CancellationToken,
 }
 
 impl ProcessManager {
@@ -209,6 +212,7 @@ impl ProcessManager {
         cmd: ShellCommand,
         interactive: bool,
         timeout: impl Into<Duration>,
+        stopping: CancellationToken,
     ) -> Self {
         let termios = if interactive {
             tcgetattr(std::io::stdin()).ok().map(Mutex::new)
@@ -224,6 +228,7 @@ impl ProcessManager {
             termios,
             interactive,
             timeout: timeout.into(),
+            stopping,
         }
     }
 
@@ -297,6 +302,10 @@ impl ProcessManager {
         env_map: &HashMap<EnvKey, secrecy::SecretString>,
     ) -> Result<(), ProcessError> {
         self.stop().await;
+        if self.stopping.is_cancelled() {
+            debug!("asked to stop; the command is not started again");
+            return Ok(());
+        }
 
         let mut command = Command::new(&self.cmd.program);
         command.args(&self.cmd.args);
@@ -387,12 +396,21 @@ impl ProcessManager {
             debug!("Files changed but resolved environment is identical; skipping restart");
             return;
         }
+        if self.has_exited() {
+            debug!("the command has ended by itself; it is not started again");
+            return;
+        }
         self.env_hash = new_hash;
         info!("Environment changed, restarting process...");
 
         if let Err(e) = self.restart(&resolved).await {
             error!("Failed to restart process: {}", e);
         }
+    }
+
+    /// Whether [`EventHandler::wait`] has an exit to report.
+    fn has_exited(&self) -> bool {
+        matches!(&self.state, ProcessState::Running { exit_rx, .. } if exit_rx.borrow().is_some())
     }
 
     pub async fn stop(&mut self) {
@@ -544,17 +562,29 @@ mod tests {
     use crate::testing::{Fixture, MockProvider, wait_for_content};
     use std::path::Path;
 
+    /// Runs `script` with the environment in `env_file`.
+    fn command(env_file: &Path, script: String, stopping: CancellationToken) -> ProcessManager {
+        let plan = EnvPlan::new(vec![format!("@{}", env_file.display()).parse().unwrap()]).unwrap();
+        ProcessManager::new(
+            EnvManager::new(plan, Arc::new(MockProvider::default())),
+            ShellCommand::new("sh".into(), vec!["-c".into(), script]),
+            false,
+            Duration::from_secs(5),
+            stopping,
+        )
+    }
+
+    fn touched(path: &Path) -> Changes {
+        Changes::from_iter([FsEvent::Changed(AbsolutePath::new(path))])
+    }
+
     #[tokio::test]
     async fn the_child_restarts_only_when_its_environment_changes() {
         let fx = Fixture::new();
         let env_file = fx.write("app.env", "FOO=1\n");
         let starts = fx.root().join("starts");
-        let plan = EnvPlan::new(vec![format!("@{}", env_file.display()).parse().unwrap()]).unwrap();
-        let env = EnvManager::new(plan, Arc::new(MockProvider::default()));
         let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
-        let cmd = ShellCommand::new("sh".into(), vec!["-c".into(), record_start]);
-        let mut process = ProcessManager::new(env, cmd, false, Duration::from_secs(5));
-        let touched = |path: &Path| Changes::from_iter([FsEvent::Changed(AbsolutePath::new(path))]);
+        let mut process = command(&env_file, record_start, CancellationToken::new());
         let changed = touched(&env_file);
         let sibling = touched(&fx.root().join("other.env"));
 
@@ -572,5 +602,39 @@ mod tests {
         // and one for the file beside the env file would have recorded "2".
         wait_for_content(&starts, Some("1\n3\n")).await;
         process.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn a_child_that_has_ended_is_not_started_again() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "STATUS=42\n");
+        let script = "exit $STATUS".to_string();
+        let mut process = command(&env_file, script, CancellationToken::new());
+        process.start().await.unwrap();
+        process.wait().await.unwrap_err();
+
+        std::fs::write(&env_file, "STATUS=0\n").unwrap();
+        process.handle(&touched(&env_file)).await.unwrap();
+
+        let ended = process.wait().await;
+        assert!(
+            matches!(&ended, Err(HandlerError::Exited(status)) if status.code() == Some(42)),
+            "{ended:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_child_is_started_after_a_stop_was_asked_for() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "FOO=1\n");
+        let stopping = CancellationToken::new();
+        let mut process = command(&env_file, "exec sleep 30".to_string(), stopping.clone());
+        process.start().await.unwrap();
+
+        stopping.cancel();
+        std::fs::write(&env_file, "FOO=2\n").unwrap();
+        process.handle(&touched(&env_file)).await.unwrap();
+
+        assert!(matches!(process.state, ProcessState::Idle));
     }
 }

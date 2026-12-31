@@ -87,7 +87,10 @@ impl<H: EventHandler> FsWatcher<H> {
             debug!("waiting for fs event");
             let exit = self.handler.wait();
 
+            // A stop comes before any more work, and steady reports do not
+            // hold up an attempt that is due.
             let event = tokio::select! {
+                biased;
                 res = exit => {
                     match res {
                         Ok(_) => {
@@ -97,15 +100,15 @@ impl<H: EventHandler> FsWatcher<H> {
                         Err(e) => return Err(WatchError::Handler(e)),
                     }
                 }
+                () = self.retries.next() => {
+                    self.retry().await?;
+                    continue;
+                }
                 report = monitor.next() => {
                     match report {
                         Some(event) => event,
                         None => return Err(WatchError::Disconnected),
                     }
-                }
-                () = self.retries.next() => {
-                    self.retry().await?;
-                    continue;
                 }
             };
 
@@ -136,10 +139,7 @@ impl<H: EventHandler> FsWatcher<H> {
 
         loop {
             tokio::select! {
-                // Timeout reached. No new events in debounce period.
-                _ = &mut sleep => {
-                    return Ok(ControlFlow::Continue);
-                }
+                biased;
                 res = self.handler.wait() => {
                     match res {
                         Ok(_) => {
@@ -148,6 +148,10 @@ impl<H: EventHandler> FsWatcher<H> {
                         }
                         Err(e) => return Err(WatchError::Handler(e)),
                     }
+                }
+                // Timeout reached. No new events in debounce period.
+                _ = &mut sleep => {
+                    return Ok(ControlFlow::Continue);
                 }
                 // New event received before timeout.
                 report = monitor.next() => {
@@ -317,6 +321,22 @@ mod tests {
         let asked = asked.lock().unwrap();
         let after = asked.iter().map(|at| (*at - started).as_secs());
         assert_eq!(after.collect::<Vec<_>>(), [1, 11, 71, 671]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_tried_again_after_a_stop() {
+        // Both are ready at once, so one round could pass by luck.
+        for _ in 0..20 {
+            let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
+            let handler = StoppableHandler::new(handler, stop.clone());
+            let mut watcher = FsWatcher::new(Duration::ZERO, handler);
+            watcher.retries.restart();
+            time::advance(Duration::from_secs(2)).await;
+            stop.cancel();
+
+            assert!(watcher.run().await.is_ok());
+            assert!(asked.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]
