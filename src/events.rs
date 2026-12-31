@@ -274,11 +274,6 @@ impl FsEventRegistry {
             everything: false,
         }
     }
-
-    /// Returns true if nothing is waiting to be handed over.
-    pub fn is_empty(&self) -> bool {
-        !self.overflowed && self.touched.is_empty()
-    }
 }
 
 /// Cancels `stop` on the first signal that asks this process to stop.
@@ -356,6 +351,6 @@ mod tests {
 
         assert!(changes.everything());
         assert!(changes.affects(|_| false));
-        assert!(registry.is_empty());
+        assert!(registry.drain().is_empty());
     }
 }

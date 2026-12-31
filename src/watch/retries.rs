@@ -1,7 +1,8 @@
 //! When to go back to work a handler could not finish.
 
+use super::reached;
 use std::time::Duration;
-use tokio::time::{self, Instant};
+use tokio::time::Instant;
 
 /// How long to wait before each further attempt.
 const DELAYS: [Duration; 4] = [
@@ -23,10 +24,7 @@ pub(super) struct Retries {
 impl Retries {
     /// Completes when the next attempt is due, and never if there is none.
     pub(super) async fn next(&self) {
-        match self.due {
-            Some(due) => time::sleep_until(due).await,
-            None => std::future::pending().await,
-        }
+        reached(self.due).await;
     }
 
     /// Grants every attempt anew. One that is already due sooner stays, so
