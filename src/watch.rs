@@ -149,6 +149,8 @@ impl<H: EventHandler> FsWatcher<H> {
                         Err(e) => return Err(WatchError::Handler(e)),
                     }
                 }
+                // Steady reports can keep the quiet period from ending.
+                () = self.retries.next() => self.retry().await?,
                 // Timeout reached. No new events in debounce period.
                 _ = &mut sleep => {
                     return Ok(ControlFlow::Continue);
@@ -321,6 +323,21 @@ mod tests {
         let asked = asked.lock().unwrap();
         let after = asked.iter().map(|at| (*at - started).as_secs());
         assert_eq!(after.collect::<Vec<_>>(), [1, 11, 71, 671]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_does_not_wait_for_a_quiet_period_to_end() {
+        let (handler, asked) = Stuck::new();
+        let mut watcher = FsWatcher::new(Duration::from_secs(5), handler);
+        let mut monitor = Monitor::new(&Watches::default()).unwrap();
+        let started = Instant::now();
+        watcher.retries.restart();
+
+        watcher.debounce_loop(&mut monitor).await.unwrap();
+
+        let asked = asked.lock().unwrap();
+        let after = asked.iter().map(|at| (*at - started).as_secs());
+        assert_eq!(after.collect::<Vec<_>>(), [1]);
     }
 
     #[tokio::test(start_paused = true)]
