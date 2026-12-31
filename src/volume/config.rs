@@ -1,25 +1,23 @@
 use super::types::MountFlags;
-use crate::config::parsers::polymorphic_vec;
+use crate::binding::{FileSecret, VolumeSecret};
+use crate::config::list::{self, RecordParser, Records};
 use crate::error::LocketError;
 use crate::path::AbsolutePath;
-use crate::provider::{ProviderArgs, SecretsProvider};
-use crate::secrets::{
-    InjectFailurePolicy, MemSize, Secret, SecretFileManager, SecretManagerConfig,
-};
+use crate::provider::ProviderArgs;
+use crate::secrets::{InjectFailurePolicy, NonZeroMemSize, SecretManagerConfig};
 use crate::volume::types::DockerOptions;
 use crate::write::{FileWriter, FileWriterArgs, FsMode};
 use clap::Args;
 use locket_derive::LayeredConfig;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use std::sync::Arc;
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeSpec {
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<VolumeSecret>,
     pub watch: bool,
     pub inject_failure_policy: InjectFailurePolicy,
-    pub max_file_size: MemSize,
+    pub max_file_size: NonZeroMemSize,
     pub writer: FileWriter,
     pub mount: MountConfig,
     pub provider: ProviderArgs,
@@ -27,7 +25,8 @@ pub struct VolumeSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountConfig {
-    pub size: MemSize,
+    /// Never zero, which the kernel takes to mean no limit.
+    pub size: NonZeroMemSize,
     pub mode: FsMode,
     pub flags: MountFlags,
 }
@@ -35,7 +34,7 @@ pub struct MountConfig {
 impl Default for MountConfig {
     fn default() -> Self {
         MountConfig {
-            size: MemSize::from_mb(10),
+            size: NonZeroMemSize::default(),
             mode: FsMode::new(0o700),
             flags: MountFlags::default(),
         }
@@ -49,7 +48,7 @@ pub struct MountOptions {
     /// Default size of the in-memory filesystem
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MOUNT_SIZE")]
     #[locket(default = MountConfig::default().size)]
-    pub size: Option<MemSize>,
+    pub size: Option<NonZeroMemSize>,
     /// Default file mode for the mounted filesystem
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MOUNT_MODE")]
     #[locket(default = MountConfig::default().mode)]
@@ -62,23 +61,49 @@ pub struct MountOptions {
 
 #[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
 #[serde(rename_all = "kebab-case")]
-#[locket(try_into = "VolumeSpec")]
-pub struct VolumeArgs {
+pub struct VolumeSecretList {
     /// Default secrets to mount into the volume
     ///
     /// These will typically be specified in driver_opts for volume.
     /// However, default secrets can be provided via CLI/ENV which would
     /// be available to all volumes by default.
+    ///
+    /// Destinations are relative to the volume root. Absolute
+    /// destinations are rejected.
+    ///
+    /// A value given on the command line is always one binding. The
+    /// environment variable holds one binding per line.
     #[arg(
         long,
         alias = "secret",
         env = "LOCKET_VOLUME_DEFAULT_SECRETS",
-        value_name = "label={{template}} or /path/to/template",
-        value_delimiter = ',',
-        hide_env_values = true
+        value_name = "[dest=]{{template}} | [dest=]@path",
+        hide_env_values = true,
+        value_parser = RecordParser::new(str::parse::<VolumeSecret>),
+        action = clap::ArgAction::Append,
     )]
-    #[serde(default, deserialize_with = "polymorphic_vec", alias = "secret")]
-    pub secrets: Vec<Secret>,
+    #[serde(
+        alias = "secret",
+        default,
+        serialize_with = "list::flat",
+        deserialize_with = "list::bindings"
+    )]
+    secrets: Vec<Records<VolumeSecret>>,
+}
+
+impl From<VolumeSecretList> for Vec<VolumeSecret> {
+    fn from(list: VolumeSecretList) -> Self {
+        Records::flatten(list.secrets)
+    }
+}
+
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
+#[serde(rename_all = "kebab-case")]
+#[locket(try_into = "VolumeSpec")]
+pub struct VolumeArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub secrets: VolumeSecretList,
 
     /// Default behavior for file watching.
     ///
@@ -96,13 +121,13 @@ pub struct VolumeArgs {
 
     /// Default policy for handling failures when errors are encountered
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_INJECT_POLICY", value_enum)]
-    #[locket(default = InjectFailurePolicy::Passthrough)]
+    #[locket(default = InjectFailurePolicy::default())]
     pub inject_failure_policy: Option<InjectFailurePolicy>,
 
     /// Default maximum size of individual secret files
     #[arg(long, env = "LOCKET_VOLUME_DEFAULT_MAX_FILE_SIZE")]
-    #[locket(default = MemSize::from_mb(10))]
-    pub max_file_size: Option<MemSize>,
+    #[locket(default = NonZeroMemSize::default())]
+    pub max_file_size: Option<NonZeroMemSize>,
 
     #[serde(flatten)]
     #[clap(flatten)]
@@ -118,25 +143,22 @@ pub struct VolumeArgs {
 }
 
 impl VolumeSpec {
-    pub fn into_manager(
-        self,
-        mountpoint: AbsolutePath,
-        provider: Arc<dyn SecretsProvider>,
-    ) -> Result<SecretFileManager, LocketError> {
-        let config = SecretManagerConfig::default()
-            .with_secrets(self.secrets)
-            .with_writer(self.writer)
-            .with_outdir(mountpoint);
-
-        SecretFileManager::new(config, provider).map_err(LocketError::from)
+    pub fn manager_config(&self, mountpoint: AbsolutePath) -> SecretManagerConfig {
+        SecretManagerConfig {
+            secrets: self.secrets.iter().cloned().map(FileSecret::from).collect(),
+            out: mountpoint,
+            inject_failure_policy: self.inject_failure_policy,
+            max_file_size: self.max_file_size,
+            writer: self.writer.clone(),
+        }
     }
 }
 
-impl TryFrom<DockerOptions> for VolumeArgs {
+impl TryFrom<&DockerOptions> for VolumeArgs {
     type Error = LocketError;
 
-    fn try_from(opts: DockerOptions) -> Result<Self, Self::Error> {
-        let json_val = expand_docker_options(opts);
+    fn try_from(opts: &DockerOptions) -> Result<Self, Self::Error> {
+        let json_val = nested(opts)?;
 
         let args: VolumeArgs = serde_json::from_value(json_val).map_err(|e| {
             LocketError::Config(format!("Invalid volume configuration: {}", e).into())
@@ -146,32 +168,37 @@ impl TryFrom<DockerOptions> for VolumeArgs {
     }
 }
 
-fn expand_docker_options(opts: DockerOptions) -> Value {
-    let mut root = Map::new();
+/// Docker options are flat, so a dotted key stands for an entry of a table:
+/// `secret.name=value` is the entry `name` of the table `secret`. Only the
+/// first dot splits, which leaves the name free to hold dots of its own.
+///
+/// An option is a value or a table, never both.
+fn nested(opts: &DockerOptions) -> Result<Value, LocketError> {
+    let mut root: Map<String, Value> = opts
+        .into_iter()
+        .filter(|(key, _)| !key.contains('.'))
+        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+        .collect();
 
-    for (k, v) in opts {
-        let (key, val) = if let Some((prefix, remainder)) = k.split_once('.') {
-            (prefix, format!("{}={}", remainder, v))
-        } else {
-            (k.as_str(), v)
+    for (key, value) in opts {
+        let Some((table, name)) = key.split_once('.') else {
+            continue;
         };
-
-        match root.entry(key.to_string()) {
-            serde_json::map::Entry::Vacant(e) => {
-                e.insert(Value::String(val));
-            }
-            serde_json::map::Entry::Occupied(mut e) => {
-                let mut list = match e.get_mut().take() {
-                    Value::Array(vec) => vec,
-                    other => vec![other],
-                };
-                list.push(Value::String(val));
-                e.insert(Value::Array(list));
-            }
-        }
+        let entries = root
+            .entry(table)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(entries) = entries else {
+            return Err(LocketError::Config(
+                format!(
+                    "option '{table}' is given both as a value and as '{table}.<name>' entries"
+                )
+                .into(),
+            ));
+        };
+        entries.insert(name.to_string(), Value::String(value.clone()));
     }
 
-    Value::Object(root)
+    Ok(Value::Object(root))
 }
 
 pub fn parse_bool_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>

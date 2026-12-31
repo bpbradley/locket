@@ -1,6 +1,7 @@
+use crate::binding::{EnvSecret, parse_env_file};
+use crate::config::list::{RecordParser, Records};
 use crate::logging::LogLevel;
 use crate::provider::ProviderArgs;
-use crate::secrets::Secret;
 use clap::{Args, Subcommand};
 #[derive(Args, Debug)]
 pub struct ComposeArgs {
@@ -13,38 +14,50 @@ pub struct ComposeArgs {
     pub cmd: ComposeCommand,
 }
 
-#[derive(Args, Debug)]
-pub struct UpArgs {
-    /// Provider configuration
-    #[command(flatten)]
-    pub provider: ProviderArgs,
-
+/// Env files apply before env entries, wherever each was given.
+#[derive(Args, Debug, Clone)]
+pub struct ComposeEnv {
     /// Files containing environment variables which may contain secret references
     #[arg(
         long,
         env = "LOCKET_ENV_FILE",
         value_name = "/path/to/.env",
         alias = "env_file",
-        value_delimiter = ',',
         hide_env_values = true,
         help_heading = None,
-        value_parser = crate::path::parse_secret_path,
+        value_parser = RecordParser::new(parse_env_file),
         action = clap::ArgAction::Append,
     )]
-    pub env_file: Vec<Secret>,
+    env_file: Vec<Records<EnvSecret>>,
 
     /// Environment variable overrides which may contain secret references
     #[arg(
         long,
         short = 'e',
         env = "LOCKET_ENV",
-        value_name = "KEY=VAL, KEY=@FILE or /path/to/.env",
-        value_delimiter = ',',
+        value_name = "KEY=VAL, KEY=@FILE or @/path/to/.env",
         hide_env_values = true,
         help_heading = None,
+        value_parser = RecordParser::new(str::parse::<EnvSecret>),
         action = clap::ArgAction::Append,
     )]
-    pub env: Vec<Secret>,
+    env: Vec<Records<EnvSecret>>,
+}
+
+impl From<ComposeEnv> for Vec<EnvSecret> {
+    fn from(env: ComposeEnv) -> Self {
+        Records::flatten(env.env_file.into_iter().chain(env.env))
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    /// Provider configuration
+    #[command(flatten)]
+    pub provider: ProviderArgs,
+
+    #[command(flatten)]
+    pub env: ComposeEnv,
 
     /// Inject variables with their exact names, without the provider service name prefix
     ///

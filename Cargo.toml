@@ -39,14 +39,13 @@ proc-macro2 = "1.0"
 locket_derive = { path = "./locket_derive", version = "0.18.0-rc.2" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-notify = "8"
+notify = "9"
 tempfile = "3"
 thiserror = "2"
 walkdir = "2"
 secrecy = { version = "0.10.3", features = ["serde"] }
 sysexits = "0.13"
 async-trait = "0.1"
-sanitize-filename = "0.6"
 humantime = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -59,7 +58,7 @@ uuid = { version = "1", features = ["serde"] }
 dotenvy = "0.15"
 serde_urlencoded = "0.7"
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
 http-body-util = "0.1"
 tower = "0.5"
 tower-service = "0.3"
@@ -97,7 +96,7 @@ compose = ["dep:dotenvy"]
 infisical = ["dep:reqwest", "dep:serde_urlencoded", "dep:percent-encoding", "dep:regex", "dep:uuid"]
 bao = ["dep:reqwest", "dep:percent-encoding"]
 exec = ["dep:dotenvy", "nix/signal", "nix/term", "tokio/process"]
-volume = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower", "dep:tower-service", "nix/mount", "dep:chrono"]
+volume = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tower", "dep:tower-service", "nix/mount", "dep:chrono", "tokio/net"]
 
 # Used to compile with mock types for testing
 testing = []
@@ -114,16 +113,13 @@ clap = { workspace = true, features = ["env", "string"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 notify.workspace = true
-tempfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 secrecy.workspace = true
 sysexits.workspace = true
-indexmap.workspace = true
 async-trait.workspace = true
-sanitize-filename.workspace = true
 humantime.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -150,6 +146,8 @@ sha2 = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
 assert_fs.workspace = true
 
 [lib]

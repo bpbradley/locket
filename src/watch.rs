@@ -2,24 +2,26 @@
 //!
 //! This module providers a generic filesystem watcher, which can be used in various contexts.
 //! It handles the complexity of "debouncing" (waiting for a quiet period)
-//! and "coalescing" (merging multiple rapid events, like Create+Modify)
+//! and "coalescing" (collecting everything a burst of events touched)
 //! to prevent the secret manager from thrashing or performing redundant updates.
 //! Implementers provide a `EventHandler` trait to specify which paths to watch
 //! and how to handle the resulting events.
 
-use crate::events::{EventHandler, FsEvent, FsEventRegistry};
-use notify::{
-    Event, RecursiveMode, Result as NotifyResult, Watcher,
-    event::{EventKind, ModifyKind, RenameMode},
-    recommended_watcher,
-};
+mod batch;
+mod monitor;
+mod reports;
+mod retries;
+
+use crate::events::{EventHandler, Handled};
+use batch::Batch;
+use monitor::Monitor;
+use retries::Retries;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use std::{path::PathBuf, str::FromStr};
+use std::{future, path::PathBuf, str::FromStr};
 use thiserror::Error;
-use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info};
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -39,16 +41,19 @@ pub enum WatchError {
     Handler(#[from] crate::events::HandlerError),
 }
 
-enum ControlFlow {
-    Continue,
-    Break,
+/// Completes at `time`, and never without one.
+async fn reached(time: Option<Instant>) {
+    match time {
+        Some(time) => time::sleep_until(time).await,
+        None => future::pending().await,
+    }
 }
 
 /// A Filesystem watcher that manages the lifecycle of event collection, debouncing, and flushing.
 pub struct FsWatcher<H: EventHandler> {
     handler: H,
-    debounce: Duration,
-    events: FsEventRegistry,
+    batch: Batch,
+    retries: Retries,
 }
 
 impl<H: EventHandler> FsWatcher<H> {
@@ -59,178 +64,71 @@ impl<H: EventHandler> FsWatcher<H> {
     pub fn new(debounce: impl Into<Duration>, handler: H) -> Self {
         Self {
             handler,
-            debounce: debounce.into(),
-            events: FsEventRegistry::new(),
+            batch: Batch::new(debounce.into()),
+            retries: Retries::default(),
         }
     }
 
     /// Run the watcher loop until `shutdown` resolves.
     ///
     /// This blocks the current task. It will:
-    /// 1. Register watches on all paths provided by the handler.
+    /// 1. Register the watches the handler asks for.
     /// 2. Buffer incoming events.
     /// 3. Wait for the `debounce` duration to pass without new events.
     /// 4. Flush the coalesced events to `handler.handle()`.
+    /// 5. Call `handler.retry()` a few times while the handler is unfinished.
     ///
     /// # Errors
     /// Returns `WatchError` if the underlying `notify` watcher fails or paths are missing.
     pub async fn run(mut self) -> Result<H, WatchError> {
-        let (tx, mut rx) = mpsc::channel::<NotifyResult<Event>>(100);
-        let tx_fs = tx.clone();
-        let mut watcher = recommended_watcher(move |res| {
-            let _ = tx_fs.blocking_send(res);
-        })?;
-        for watched in self.handler.paths() {
-            if !watched.exists() {
-                return Err(WatchError::SourceMissing(watched.to_path_buf()));
-            }
-            let mode = if watched.is_dir() {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
-            };
-            watcher.watch(&watched, mode)?;
-            info!(path=?watched, "watching for changes");
+        let mut monitor = Monitor::new(&self.handler.watches())?;
+        if self.handler.unfinished() {
+            self.retries.restart();
         }
-
-        loop {
-            debug!("waiting for fs event");
-            let exit = self.handler.wait();
-
-            let event = tokio::select! {
-                res = exit => {
-                    match res {
-                        Ok(_) => {
-                            info!("handler exit signal received");
-                            break;
-                        }
-                        Err(e) => return Err(WatchError::Handler(e)),
-                    }
-                }
-                signal = rx.recv() => {
-                    match signal {
-                        Some(Ok(ev)) => ev,
-                        Some(Err(e)) => {
-                            warn!(error=?e, "notify internal error");
-                            continue;
-                        }
-                        None => return Err(WatchError::Disconnected),
-                    }
-                }
-            };
-
-            if !self.ingest_event(event) {
-                continue;
-            }
-
-            // Enter debounce loop to coalesce rapid successive events
-            match self.debounce_loop(&mut rx).await? {
-                ControlFlow::Continue => {
-                    self.flush_events().await?;
-                }
-                ControlFlow::Break => {
-                    info!("exiting watcher loop.");
-                    break;
-                }
-            }
-        }
-        Ok(self.handler)
-    }
-
-    /// Debounce loop to wait for a quiet period before processing events so as not to overwhelm the handler
-    async fn debounce_loop(
-        &mut self,
-        rx: &mut mpsc::Receiver<NotifyResult<Event>>,
-    ) -> Result<ControlFlow, WatchError> {
-        debug!("Debouncing events for {:?}", self.debounce);
-        let deadline = Instant::now() + self.debounce;
-
-        // Use sleep_until for precise deadline handling
-        let sleep = time::sleep_until(deadline);
-        tokio::pin!(sleep);
 
         loop {
             tokio::select! {
-                // Timeout reached. No new events in debounce period.
-                _ = &mut sleep => {
-                    return Ok(ControlFlow::Continue);
+                biased;
+                stopped = self.handler.wait() => {
+                    stopped?;
+                    info!("handler exit signal received");
+                    return Ok(self.handler);
                 }
-                res = self.handler.wait() => {
-                    match res {
-                        Ok(_) => {
-                            info!("handler exit signal received during debounce.");
-                            return Ok(ControlFlow::Break);
-                        }
-                        Err(e) => return Err(WatchError::Handler(e)),
-                    }
+                () = self.batch.complete() => self.flush(&mut monitor).await?,
+                report = monitor.next() => {
+                    self.batch.add(report.ok_or(WatchError::Disconnected)?);
                 }
-                // New event received before timeout.
-                signal = rx.recv() => {
-                    match signal {
-                        Some(Ok(event)) => {
-                            if self.ingest_event(event) {
-                                // Reset the timer
-                                sleep.as_mut().reset(Instant::now() + self.debounce);
-                            }
-                        }
-                        Some(Err(e)) => {
-                            warn!(error=?e, "notify internal error");
-                        }
-                        None => return Err(WatchError::Disconnected),
-                    }
-                }
+                // What still changes may be half written.
+                () = self.retries.next(), if self.batch.is_empty() => self.retry().await?,
             }
         }
     }
 
-    /// Ingest a filesystem event into the registry, returning true if it was relevant
-    fn ingest_event(&mut self, event: Event) -> bool {
-        if let Some(fs_ev) = Self::map_fs_event(&event) {
-            self.events.register(fs_ev);
-            return true;
+    /// Hands the batch to the handler.
+    async fn flush(&mut self, monitor: &mut Monitor) -> Result<(), WatchError> {
+        let changes = monitor.follow(self.batch.take()).await;
+        debug!(
+            count = changes.touched().count(),
+            everything = changes.everything(),
+            "processing batched fs events"
+        );
+
+        match self.handler.handle(&changes).await? {
+            Handled::Ignored => {}
+            Handled::Acted if self.handler.unfinished() => self.retries.restart(),
+            Handled::Acted => self.retries.stop(),
         }
-        false
-    }
-
-    /// Flush the registered events to the handler for processing
-    async fn flush_events(&mut self) -> Result<(), WatchError> {
-        if self.events.is_empty() {
-            return Ok(());
-        }
-
-        let events: Vec<_> = self.events.drain().collect();
-        debug!(count = events.len(), "processing batched fs events");
-
-        self.handler.handle(events).await?;
         Ok(())
     }
 
-    /// Map a notify Event to an FsEvent, if relevant
-    fn map_fs_event(event: &Event) -> Option<FsEvent> {
-        match &event.kind {
-            EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_)) => {
-                event.paths.first().map(|src| FsEvent::Write(src.into()))
-            }
-            EventKind::Remove(_) => event.paths.first().map(|src| FsEvent::Remove(src.into())),
-            EventKind::Modify(ModifyKind::Name(mode)) => match mode {
-                RenameMode::Both => {
-                    if let [from, to, ..] = &event.paths[..] {
-                        Some(FsEvent::Move {
-                            from: from.into(),
-                            to: to.into(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                // Renamed to an unknown location == Remove(X)
-                RenameMode::From => event.paths.first().map(|src| FsEvent::Remove(src.into())),
-                // Renamed from an unknown location == Write(X)
-                RenameMode::To => event.paths.first().map(|src| FsEvent::Write(src.into())),
-                _ => None,
-            },
-            _ => None,
+    async fn retry(&mut self) -> Result<(), WatchError> {
+        self.handler.retry().await?;
+        if !self.handler.unfinished() {
+            self.retries.stop();
+        } else if !self.retries.advance() {
+            error!("the last attempt failed too; nothing is tried again until a source changes");
         }
+        Ok(())
     }
 }
 
@@ -287,5 +185,143 @@ impl From<DebounceDuration> for Duration {
 impl Default for DebounceDuration {
     fn default() -> Self {
         DebounceDuration(Duration::from_millis(500))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{Changes, FsEvent, HandlerError, StoppableHandler, Watches};
+    use crate::path::AbsolutePath;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    /// Never finishes. Records when it was asked to try again.
+    struct Stuck {
+        reads: AbsolutePath,
+        asked: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Stuck {
+        fn new() -> (Self, Arc<Mutex<Vec<Instant>>>) {
+            let asked = Arc::default();
+            let stuck = Self {
+                reads: AbsolutePath::new("/read"),
+                asked: Arc::clone(&asked),
+            };
+            (stuck, asked)
+        }
+    }
+
+    #[async_trait]
+    impl EventHandler for Stuck {
+        fn watches(&self) -> Watches {
+            Watches::default()
+        }
+
+        async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+            Ok(if changes.affects(|path| *path == self.reads) {
+                Handled::Acted
+            } else {
+                Handled::Ignored
+            })
+        }
+
+        fn unfinished(&self) -> bool {
+            true
+        }
+
+        async fn retry(&mut self) -> Result<(), HandlerError> {
+            self.asked.lock().unwrap().push(Instant::now());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_handler_is_asked_a_few_times_and_can_be_stopped() {
+        let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
+        let started = Instant::now();
+        let watcher = FsWatcher::new(Duration::ZERO, StoppableHandler::new(handler, stop.clone()));
+
+        let hour = async {
+            time::sleep(Duration::from_secs(3600)).await;
+            stop.cancel();
+        };
+        assert!(tokio::join!(watcher.run(), hour).0.is_ok());
+
+        let asked = asked.lock().unwrap();
+        let after = asked.iter().map(|at| (*at - started).as_secs());
+        assert_eq!(after.collect::<Vec<_>>(), [1, 11, 71, 671]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_waits_until_nothing_changes_any_more() {
+        let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
+        let handler = StoppableHandler::new(handler, stop.clone());
+        let mut watcher = FsWatcher::new(Duration::from_secs(5), handler);
+        let started = Instant::now();
+        watcher
+            .batch
+            .add(FsEvent::Changed(AbsolutePath::new("/unread")));
+
+        let a_while = async {
+            time::sleep(Duration::from_secs(10)).await;
+            stop.cancel();
+        };
+        assert!(tokio::join!(watcher.run(), a_while).0.is_ok());
+
+        let asked = asked.lock().unwrap();
+        let after = asked.iter().map(|at| (*at - started).as_secs());
+        assert_eq!(after.collect::<Vec<_>>(), [5]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_tried_again_after_a_stop() {
+        // Both are ready at once, so one round could pass by luck.
+        for _ in 0..20 {
+            let ((handler, asked), stop) = (Stuck::new(), CancellationToken::new());
+            let handler = StoppableHandler::new(handler, stop.clone());
+            let mut watcher = FsWatcher::new(Duration::ZERO, handler);
+            watcher.retries.restart();
+            time::advance(Duration::from_secs(2)).await;
+            stop.cancel();
+
+            assert!(watcher.run().await.is_ok());
+            assert!(asked.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_batch_the_handler_acted_on_grants_further_attempts() {
+        let mut watcher = FsWatcher::new(Duration::ZERO, Stuck::new().0);
+        let mut monitor = Monitor::new(&Watches::default()).unwrap();
+        watcher.retries.restart();
+        while watcher.retries.advance() {}
+        let due = async |watcher: &FsWatcher<Stuck>| {
+            let soon = Duration::from_secs(1);
+            time::timeout(soon, watcher.retries.next()).await.is_ok()
+        };
+
+        for (path, granted) in [("/unread", false), ("/read", true)] {
+            let changed = FsEvent::Changed(AbsolutePath::new(path));
+            watcher.batch.add(changed);
+            watcher.flush(&mut monitor).await.unwrap();
+            assert_eq!(due(&watcher).await, granted, "{path}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_that_keep_coming_do_not_put_an_attempt_off() {
+        let mut retries = Retries::default();
+        let started = Instant::now();
+        retries.restart();
+        for _ in 0..2 {
+            time::advance(Duration::from_millis(600)).await;
+            retries.restart();
+        }
+
+        retries.next().await;
+        assert_eq!(started.elapsed().as_secs(), 1);
     }
 }

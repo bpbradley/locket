@@ -37,7 +37,11 @@ cmd = "docker compose -f compose.debug.yaml run --remove-orphans --rm --entrypoi
 [docker-test]
 description = "Run test of docker image"
 path = "docker/tests/sidecar"
-cmd = "LOCKET_IMAGE_REPO=${LOCKET_IMAGE_REPO:-bpbradley/locket} docker compose -f compose.tests.yaml -p tests up"
+cmd = "LOCKET_IMAGE_REPO=${LOCKET_IMAGE_REPO:-bpbradley/locket} docker compose -f compose.tests.yaml -p tests up --exit-code-from observer"
+
+[docker-test-verifier]
+description = "Check that the sidecar verifier rejects broken outputs"
+cmd = "sh docker/tests/sidecar/verify.selftest.sh"
 
 [docker-plugin-config]
 cmd = 'docker plugin set bpbradley/locket:plugin config.source="/etc/locket" && docker plugin enable bpbradley/locket:plugin'

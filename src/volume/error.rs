@@ -1,4 +1,5 @@
 use crate::error::LocketError;
+use crate::write::WriterError;
 use http_body_util::Full;
 use hyper::{Response, StatusCode, body::Bytes};
 use serde::Serialize;
@@ -18,11 +19,17 @@ pub enum PluginError {
     #[error("volume not found")]
     NotFound,
 
-    #[error("volume in use")]
-    InUse,
-
     #[error("internal error: {0}")]
     Internal(String),
+
+    #[error("could not save the volumes: {0}")]
+    Save(#[from] WriterError),
+
+    #[error("{cause} (releasing the mount acquired for this attempt also failed: {cleanup})")]
+    Rollback {
+        cause: Box<PluginError>,
+        cleanup: Box<PluginError>,
+    },
 }
 
 #[derive(Serialize)]

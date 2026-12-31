@@ -12,16 +12,16 @@ Run as a Docker Volume Plugin
 | Command | Env | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--config` | `LOCKET_CONFIG` |  | Path to configuration files<br><br>Can be specified multiple times to layer multiple files. Each file is loaded in the order specified, with later files overriding earlier ones. |
-| `--secrets` | `LOCKET_VOLUME_DEFAULT_SECRETS` |  | Default secrets to mount into the volume<br><br>These will typically be specified in driver_opts for volume. However, default secrets can be provided via CLI/ENV which would be available to all volumes by default. |
+| `--secrets` | `LOCKET_VOLUME_DEFAULT_SECRETS` |  | Default secrets to mount into the volume<br><br>These will typically be specified in driver_opts for volume. However, default secrets can be provided via CLI/ENV which would be available to all volumes by default.<br><br>Destinations are relative to the volume root. Absolute destinations are rejected.<br><br>A value given on the command line is always one binding. The environment variable holds one binding per line. |
 | `--user` | `LOCKET_FILE_OWNER` |  | Owner of the file/dir<br><br>Defaults to the running user/group. The running user must have write permissions on the directory to change the owner. |
 | `--provider` | `SECRETS_PROVIDER` |  | Secrets provider backend to use <br><br> **Choices:**<br>- `op`: 1Password Service Account<br>- `op-connect`: 1Password Connect Provider<br>- `bws`: Bitwarden Secrets Provider<br>- `infisical`: Infisical Secrets Provider<br>- `bao`: OpenBao / HashiCorp Vault Provider |
 | `--socket` | `LOCKET_PLUGIN_SOCKET` | `/run/docker/plugins/locket.sock` | Path to the listening socket |
 | `--state-dir` | `LOCKET_PLUGIN_STATE_DIR` | `/var/lib/locket` | Path to directory where state configuration is stored.<br><br>This is where the plugin will store necessary data to reload configured volumes from cold start |
-| `--runtime-dir` | `LOCKET_PLUGIN_RUNTIME_DIR` | `/var/lib/locket` | Path to directory where runtime data is stored.<br><br>This is where volumes are physically mounted on the host filesystem. |
+| `--runtime-dir` | `LOCKET_PLUGIN_RUNTIME_DIR` | `/var/lib/locket/mounts` | Path to directory where runtime data is stored.<br><br>This is where volumes are physically mounted on the host filesystem. Each volume is a directory here under its own name, so the directory should hold nothing else. |
 | `--log-format` | `LOCKET_LOG_FORMAT` | `text` | Log format <br><br> **Choices:**<br>- `text`: Plain text log format<br>- `json`: JSON log format<br>- `compose`: Special format for Docker Compose Provider specification |
 | `--log-level` | `LOCKET_LOG_LEVEL` | `info` | Log level <br><br> **Choices:**<br>- `trace`<br>- `debug`<br>- `info`<br>- `warn`<br>- `error` |
 | `--watch` | `LOCKET_VOLUME_DEFAULT_WATCH` | `false` | Default behavior for file watching.<br><br>If set to true, the volume will watch for changes in the secrets and update the files accordingly. <br><br> **Choices:**<br>- `true`<br>- `false` |
-| `--inject-failure-policy` | `LOCKET_VOLUME_DEFAULT_INJECT_POLICY` | `passthrough` | Default policy for handling failures when errors are encountered <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: On failure, copy the unmodified secret to destination<br>- `ignore`: On failure, ignore the secret and log a warning |
+| `--inject-failure-policy` | `LOCKET_VOLUME_DEFAULT_INJECT_POLICY` | `error` | Default policy for handling failures when errors are encountered <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: If the provider cannot resolve a secret, write its source to the destination unresolved. Any other failure is an error<br>- `ignore`: On failure, ignore the secret and log a warning |
 | `--max-file-size` | `LOCKET_VOLUME_DEFAULT_MAX_FILE_SIZE` | `10M` | Default maximum size of individual secret files |
 | `--file-mode` | `LOCKET_FILE_MODE` | `0600` | File permission mode |
 | `--dir-mode` | `LOCKET_DIR_MODE` | `0700` | Directory permission mode |
@@ -87,7 +87,7 @@ socket = "/run/docker/plugins/locket.sock"
 state-dir = "/var/lib/locket"
 
 # Path to directory where runtime data is stored
-runtime-dir = "/var/lib/locket"
+runtime-dir = "/var/lib/locket/mounts"
 
 # Log format
 log-format = "text"
@@ -102,7 +102,7 @@ secrets = []
 watch = false
 
 # Default policy for handling failures when errors are encountered
-inject-failure-policy = "passthrough"
+inject-failure-policy = "error"
 
 # Default maximum size of individual secret files
 max-file-size = "10M"

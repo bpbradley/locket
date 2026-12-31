@@ -10,25 +10,33 @@ Inject secrets from secret references into files and directories.
 Example:
 
 ```sh
-locket inject --provider bws --bws-token=file:/path/to/token \ # Select the BWS provider
-    --out /run/secrets/locket \ # Default output directory
-    --secret=/path/to/secrets.yaml \ # An anonymous secret file, placed in `/run/secrets/locket/secrets.yaml`
-    --secret=auth_key=@key.pem \ # A named secret file, placed in `/run/secrets/locket/auth_key`
-    --map ./tpl:/run/secrets/locket/mapped \ # Maps all templates in `./tpl/` directory to secrets in `/run/secrets/locket/mapped`
+locket inject --provider op --op-token file:/path/to/token \
+    --out /run/secrets/locket \
+    --secret "db_pass={{ op://vault/db/password }}" \
+    --secret "db/db_pass={{ op://vault/db/password }}" \
+    --secret auth_key=@key.pem \
+    --secret @/path/to/secrets.yaml \
+    --secret /run/secrets/locket/mapped/=@./tpl/
 ```
+
+With `--out /run/secrets/locket`, this writes:
+
+- `db_pass` and `db/db_pass` from inline templates
+- `auth_key` from the template file `key.pem`
+- `secrets.yaml`, named after its template file
+- every template under `./tpl/` into `mapped/`
 
 ### Options
 
 | Command | Env | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--config` | `LOCKET_CONFIG` |  | Path to configuration files<br><br>Can be specified multiple times to layer multiple files. Each file is loaded in the order specified, with later files overriding earlier ones. |
-| `--status-file` | `LOCKET_STATUS_FILE` |  | Status file path used for healthchecks.<br><br>If not provided, no status file is created.<br><br>**Docker Default:** `/dev/shm/locket/ready` |
-| `--map` | `SECRET_MAP` |  | Mapping of source paths to destination paths.<br><br>Maps sources (holding secret templates) to destination paths (where secrets are materialized) in the form `SRC:DST` or `SRC=DST`.<br><br>Multiple mappings can be provided, separated by commas, or supplied multiple times as arguments.<br><br>Example: `--map /templates:/run/secrets/app`<br><br>**CLI Default:** No mappings <br>**Docker Default:** `/templates:/run/secrets/locket` |
-| `--secrets` | `LOCKET_SECRETS` |  | Additional secret values specified as LABEL=SECRET_TEMPLATE<br><br>Multiple values can be provided, separated by commas. Or supplied multiple times as arguments.<br><br>Loading from file is supported via `LABEL=@/path/to/file`.<br><br>Example:<br><br>```sh --secret db_password={{op://..}} --secret api_key={{op://..}} ``` |
+| `--status-file` | `LOCKET_STATUS_FILE` |  | Status file path used for healthchecks.<br><br>The file is created once the injection at startup has finished, and it is removed again at the next start before anything else happens. It does not reflect changes applied later in watch mode. Under the `ignore` policy it is created even if some secrets failed.<br><br>Only a status file is ever replaced or removed. If anything else is at the path, it is left as it is and the start fails.<br><br>If not provided, no status file is created.<br><br>**Docker Default:** `/dev/shm/locket/ready` |
+| `--secrets` | `LOCKET_SECRETS` |  | Secret bindings in the form `[DEST=]SOURCE`<br><br>Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory on disk. DEST is a path relative to `--out`, or an absolute path. A trailing `/` marks a directory destination. Omitting DEST derives it from the source file name.<br><br>Repeat the flag for multiple bindings.<br><br>Example:<br><br>```sh --secret "db_password={{ op://.. }}" --secret "db/db_password={{ op://.. }}" --secret auth_key=@/templates/key.pem --secret /run/secrets/app/=@/templates/app/ --secret @/templates/secrets.yaml ``` |
 | `--user` | `LOCKET_FILE_OWNER` |  | Owner of the file/dir<br><br>Defaults to the running user/group. The running user must have write permissions on the directory to change the owner. |
 | `--mode` | `LOCKET_INJECT_MODE` | `one-shot` | Mode of operation <br><br> **Choices:**<br>- `one-shot`: **Default** Materialize all secrets once and exit<br>- `watch`: **Docker Default** Watch for changes on templates and reinject<br>- `park`: Inject once and then park to keep the process alive |
 | `--out` | `DEFAULT_SECRET_DIR` | `/run/secrets/locket` | Directory where secret values (literals) are materialized |
-| `--inject-failure-policy` | `INJECT_POLICY` | `passthrough` | Policy for handling injection failures <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: On failure, copy the unmodified secret to destination<br>- `ignore`: On failure, ignore the secret and log a warning |
+| `--inject-failure-policy` | `INJECT_POLICY` | `error` | Policy for handling injection failures <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: If the provider cannot resolve a secret, write its source to the destination unresolved. Any other failure is an error<br>- `ignore`: On failure, ignore the secret and log a warning |
 | `--max-file-size` | `MAX_FILE_SIZE` | `10M` | Maximum allowable size for a template file. Files larger than this will be rejected.<br><br>Supports human-friendly suffixes like K, M, G (e.g. 10M = 10 Megabytes). |
 | `--file-mode` | `LOCKET_FILE_MODE` | `0600` | File permission mode |
 | `--dir-mode` | `LOCKET_DIR_MODE` | `0700` | Directory permission mode |
@@ -98,40 +106,33 @@ mode = "one-shot"
 # Status file path used for healthchecks
 # status-file = ...
 
-# Mapping of source paths to destination paths
-# 
-# TOML syntax supports list of strings or map form:
-# List form:
-# map = ["/templates:/run/secrets/app", "/config:/run/secrets/config"]
-# 
-# Map form:
-# [map]
-# source = "/templates"
-# destination = "/run/secrets/app"
-# [map]
-# source = "/config"
-# destination = "/run/secrets/config"
-# 
-map = []
-
-# Additional secret values specified as LABEL=SECRET_TEMPLATE
-# 
-# TOML syntax supports list of strings or map form:
-# List form:
-# secrets = ["db_password={{..}}", "api_key={{..}}"]
-# 
-# Map form:
+# Secret bindings in the form `[DEST=]SOURCE`
+#
+# TOML syntax supports string list, table, or structured forms:
+# List form (CLI syntax):
+# secrets = ["db_password={{..}}", "app/=@/templates/app/"]
+#
+# Table form:
 # [secrets]
 # db_password = "{{..}}"
-# api_key = "{{..}}"
-# 
+# "db/db_password" = "{{..}}"
+#
+# Structured form:
+# [[secrets]]
+# dst = "db/db_password"
+# template = "{{..}}"
+#
+# [[secrets]]
+# dst = "/run/secrets/app/"
+# file = "/templates/app"
+#
 secrets = []
 
 # Directory where secret values (literals) are materialized
 out = "/run/secrets/locket"
 
 # Policy for handling injection failures
-inject-failure-policy = "passthrough"
+inject-failure-policy = "error"
 
 # Maximum allowable size for a template file. Files larger than this will be rejected
 max-file-size = "10M"

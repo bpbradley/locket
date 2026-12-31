@@ -1,67 +1,129 @@
 //! Secret file management.
 //!
-//! This module defines the `SecretFileManager`, which is responsible for
-//! managing secret files based on file-backed templates containing secret references.
+//! [`InjectionPlan`] validates a configuration. [`SecretFileManager`] keeps
+//! its outputs in line with its sources.
 
-use crate::events::{EventHandler, FsEvent, HandlerError};
+use crate::events::{Changes, EventHandler, Handled, HandlerError, Watches};
 use crate::path::{AbsolutePath, CanonicalPath};
 use crate::provider::SecretsProvider;
+use crate::secrets::SecretError;
 use crate::secrets::config::{InjectFailurePolicy, SecretManagerConfig};
-use crate::secrets::registry::SecretFileRegistry;
-use crate::secrets::{SecretError, SecretSource, file::SecretFile};
-use crate::template::Template;
+use crate::secrets::executor::{Executor, OnFailure};
+use crate::secrets::footprint::Footprint;
+use crate::secrets::registry::{Blocker, Conflict, Registry};
+use crate::secrets::resolve::Resolver;
+use crate::secrets::route::{Route, RouteTable};
+use crate::source::Survey;
 use async_trait::async_trait;
-use secrecy::ExposeSecret;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
-/// Manager for secret files, responsible for resolving and materializing secrets
-/// based on templates and secret references.
-///
-/// It maintains a registry of secret files, handles file system events,
-/// and interacts with a secrets provider to fetch secret values.
+/// The bindings of a configuration, checked against each other and against
+/// the other files the command reads.
+pub(crate) struct InjectionPlan {
+    config: SecretManagerConfig,
+    registry: Registry,
+}
+
+impl InjectionPlan {
+    /// `also_read` are the files the command reads for another purpose. No
+    /// binding may write over them, so every command has to name them, even
+    /// when there are none.
+    ///
+    /// Reads the configured sources, but needs no provider and writes
+    /// nothing.
+    pub(crate) fn new<'a>(
+        config: SecretManagerConfig,
+        also_read: impl IntoIterator<Item = &'a CanonicalPath>,
+    ) -> Result<Self, SecretError> {
+        let routes = RouteTable::lower(&config.secrets, &config.out)?;
+
+        let mut footprint = Footprint::default();
+        // Only template directories conflict with the unused output root,
+        // so without any there is no reason to look it up.
+        if routes
+            .iter()
+            .any(|route| matches!(route, Route::Tree { .. }))
+        {
+            footprint.reserve(&config.out)?;
+        }
+        for route in routes.iter() {
+            match route {
+                Route::Tree { source, dest } => {
+                    footprint.read_tree(source)?;
+                    footprint.write_tree(dest.place())?;
+                }
+                Route::File { source, .. } => footprint.read_file(source)?,
+                Route::Inline { .. } => {}
+            }
+        }
+
+        let mut registry = Registry::new(routes);
+        for source in sources(registry.routes()) {
+            let survey = Survey::of(source);
+            for hidden in survey.unseen() {
+                warn!(path = ?hidden, "could not look for templates here; skipping");
+            }
+            registry.observe(&survey);
+        }
+        for place in registry.claimed() {
+            footprint.write_file(&place)?;
+        }
+
+        for file in also_read {
+            footprint.read_file(file)?;
+        }
+
+        Self { config, registry }.unconflicted()
+    }
+
+    /// A plan is only valid when every claim can publish.
+    fn unconflicted(self) -> Result<Self, SecretError> {
+        match self.registry.conflicts().into_iter().next() {
+            Some(conflict) => Err(conflict.into()),
+            None => Ok(self),
+        }
+    }
+}
+
+fn sources(routes: &RouteTable) -> Vec<AbsolutePath> {
+    routes
+        .sources()
+        .into_iter()
+        .map(|source| source.clone().into())
+        .collect()
+}
+
+/// Keeps the outputs of a configuration in line with its sources: the
+/// registry plans, the executor carries out, the registry records.
 pub struct SecretFileManager {
     config: SecretManagerConfig,
-    registry: SecretFileRegistry,
-    literals: Vec<SecretFile>,
-    provider: Arc<dyn SecretsProvider>,
+    registry: Registry,
+    executor: Executor,
 }
 
 impl SecretFileManager {
     pub fn new(
-        mut config: SecretManagerConfig,
+        config: SecretManagerConfig,
         provider: Arc<dyn SecretsProvider>,
     ) -> Result<Self, SecretError> {
-        config.validate_structure()?;
-
-        let mut pinned = Vec::new();
-        let mut literals = Vec::new();
-
-        for s in &config.secrets {
-            let f = SecretFile::from_secret(s.clone(), &config.out, config.max_file_size)?;
-            match f.source() {
-                SecretSource::File(_) => pinned.push(f),
-                SecretSource::Literal { .. } => literals.push(f),
-            }
-        }
-
-        let registry = SecretFileRegistry::new(config.map.clone(), pinned, config.max_file_size);
-
-        let manager = Self {
-            config,
-            registry,
-            literals,
-            provider,
-        };
-
-        manager.collisions()?;
-
-        Ok(manager)
+        let plan = InjectionPlan::new(config, [])?;
+        Ok(Self::from_plan(plan, provider))
     }
 
-    pub fn iter_secrets(&self) -> impl Iterator<Item = &SecretFile> {
-        self.registry.iter().chain(self.literals.iter())
+    pub(crate) fn from_plan(plan: InjectionPlan, provider: Arc<dyn SecretsProvider>) -> Self {
+        let executor = Executor::new(
+            Resolver::new(provider),
+            plan.config.writer.clone(),
+            plan.config.inject_failure_policy,
+            plan.config.max_file_size.get(),
+        );
+        Self {
+            config: plan.config,
+            registry: plan.registry,
+            executor,
+        }
     }
 
     pub fn config(&self) -> &SecretManagerConfig {
@@ -69,351 +131,109 @@ impl SecretFileManager {
     }
 
     pub fn sources(&self) -> Vec<AbsolutePath> {
-        let pinned = self
-            .registry
-            .iter()
-            .filter_map(|f| f.source().path().map(|p| AbsolutePath::from(p.clone())));
-        let mapped = self
-            .config
-            .map
-            .iter()
-            .map(|m| AbsolutePath::from(m.src().clone()));
-
-        pinned.chain(mapped).collect()
+        sources(self.registry.routes())
     }
 
-    async fn resolve(&self, file: &SecretFile) -> Result<String, SecretError> {
-        let f = file.clone();
-        let content =
-            tokio::task::spawn_blocking(move || f.content().map(|c| c.into_owned())).await??;
-
-        let tpl = Template::parse(&content, &*self.provider);
-
-        if tpl.has_secrets() {
-            let references_to_fetch = tpl.references();
-
-            info!(dst=?file.dest(), count=references_to_fetch.len(), "fetching secrets from template");
-            let secrets_map = self.provider.fetch_map(&references_to_fetch).await?;
-
-            let output = tpl.render_with(|k| secrets_map.get(k).map(|s| s.expose_secret()));
-            Ok(output.into_owned())
-        } else {
-            // Try to parse the entire trimmed content as a single reference.
-            if let Some(reference) = self.provider.parse(content.trim()) {
-                info!(dst=?file.dest(), "fetching bare secret");
-
-                let secrets_map = self
-                    .provider
-                    .fetch_map(std::slice::from_ref(&reference))
-                    .await?;
-
-                match secrets_map.get(&reference) {
-                    Some(val) => Ok(val.expose_secret().to_string()),
-                    None => {
-                        warn!(dst=?file.dest(), "provider returned success but secret value was missing");
-                        Ok(content) // Fallback to original content
-                    }
-                }
-            } else {
-                // Not a template and not a bare secret, so just return the original content.
-                debug!(dst=?file.dest(), "no resolvable secrets found; passing through");
-                Ok(content)
-            }
-        }
+    /// Resolves and writes every output, changed or not. `ignore` logs a
+    /// failure and carries on, any other policy stops at the first one.
+    pub async fn inject_all(&mut self) -> Result<(), SecretError> {
+        self.registry.renew();
+        self.reconcile(match self.config.inject_failure_policy {
+            InjectFailurePolicy::Ignore => OnFailure::Continue,
+            InjectFailurePolicy::Error | InjectFailurePolicy::Passthrough => OnFailure::Stop,
+        })
+        .await
     }
 
-    pub async fn materialize(&self, file: &SecretFile, content: String) -> Result<(), SecretError> {
-        let writer = self.config.writer.clone();
-        let dest = file.dest().clone();
-        let bytes = content.into_bytes();
-
-        tokio::task::spawn_blocking(move || writer.atomic_write(&dest, &bytes)).await??;
-
-        Ok(())
+    /// Failures are logged as they happen. None of them ends the watch.
+    async fn catch_up(&mut self) {
+        let _ = self.reconcile(OnFailure::Continue).await;
     }
 
-    async fn handle_policy(
-        &self,
-        file: &SecretFile,
-        err: SecretError,
-        policy: InjectFailurePolicy,
-    ) -> Result<(), SecretError> {
-        if let SecretError::SourceMissing(path) = &err {
-            debug!("Source doesn't exist: {:?}. Ignoring.", path);
-            return Ok(());
+    async fn reconcile(&mut self, on_failure: OnFailure) -> Result<(), SecretError> {
+        let changes = self.registry.plan();
+        changes.conflicts.iter().for_each(report);
+
+        let report = self.executor.run(changes, on_failure).await;
+        for outcome in &report.outcomes {
+            self.registry.record(outcome);
         }
-
-        match policy {
-            InjectFailurePolicy::Error => Err(err),
-            InjectFailurePolicy::Passthrough => {
-                warn!(
-                    src = ?file.source().label(),
-                    dst = ?file.dest(),
-                    error = ?err,
-                    "injection failed; policy=passthrough. Reverting to raw copy."
-                );
-                let f = file.clone();
-                let raw = tokio::task::spawn_blocking(move || {
-                    // unwrap_or_default to take IO errors during fallback
-                    // if we can't read the source, we just don't write anything
-                    f.content().map(|c| c.into_owned()).unwrap_or_default()
-                })
-                .await?;
-
-                if !raw.is_empty() {
-                    self.materialize(file, raw).await?;
-                }
-                Ok(())
-            }
-            InjectFailurePolicy::Ignore => {
-                warn!(src = ?file.source().label(), dst = ?file.dest(), error = ?err, "injection failed; ignoring");
-                Ok(())
-            }
-        }
-    }
-
-    pub async fn process(&self, file: &SecretFile) -> Result<(), SecretError> {
-        match self.resolve(file).await {
-            Ok(content) => {
-                if let Err(e) = self.materialize(file, content).await {
-                    return self
-                        .handle_policy(file, e, self.config.inject_failure_policy)
-                        .await;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.handle_policy(file, e, self.config.inject_failure_policy)
-                    .await
-            }
-        }
-    }
-
-    pub async fn inject_all(&self) -> Result<(), SecretError> {
-        for file in self.iter_secrets() {
-            self.process(file).await?;
-        }
-        Ok(())
-    }
-
-    fn collisions(&self) -> Result<(), SecretError> {
-        // Collect all secret destinations and label their sources
-        let mut entries: Vec<(&AbsolutePath, String)> = Vec::new();
-
-        for file in self.iter_secrets() {
-            entries.push((file.dest(), format!("File({})", file.source().label())));
-        }
-
-        // Sort Lexicographically
-        entries.sort_by_key(|(path, _)| *path);
-
-        // Linear scan
-        for i in 0..entries.len().saturating_sub(1) {
-            let (curr_path, curr_src) = &entries[i];
-            let (next_path, next_src) = &entries[i + 1];
-
-            // Collision
-            if curr_path == next_path {
-                return Err(SecretError::Collision {
-                    first: curr_src.clone(),
-                    second: next_src.clone(),
-                    dst: curr_path.to_path_buf(),
-                });
-            }
-
-            // Nesting conflict
-            if next_path.starts_with(curr_path) {
-                return Err(SecretError::StructureConflict {
-                    blocker: curr_src.clone(),
-                    blocked: next_src.clone(),
-                });
-            }
-        }
-
-        Ok(())
-    }
-
-    fn handle_remove(&mut self, src: AbsolutePath) -> Result<(), SecretError> {
-        let removed = self.registry.remove(&src);
-        if removed.is_empty() {
-            debug!(
-                ?src,
-                "event: path removed but no secrets were tracked there"
-            );
-            return Ok(());
-        }
-
-        for file in &removed {
-            let dst = file.dest();
-            if dst.exists() {
-                std::fs::remove_file(dst)?;
-            }
-            debug!("event: removed secret file: {:?}", file.dest());
-        }
-
-        // Clean up empty parent directories
-        if let Some(ceiling) = self.registry.resolve(src.clone()) {
-            self.cleanup_parents(removed, &ceiling);
-        }
-
-        Ok(())
-    }
-
-    fn cleanup_parents(&self, removed_files: Vec<SecretFile>, ceiling: &AbsolutePath) {
-        let mut candidates = std::collections::HashSet::new();
-        for file in removed_files {
-            if let Some(parent) = file.dest().parent() {
-                candidates.insert(parent.to_path_buf());
-            }
-        }
-
-        for dir in candidates {
-            if let Ok(candidate) = CanonicalPath::try_new(dir)
-                && candidate.starts_with(ceiling)
-            {
-                self.bubble_delete(candidate.into(), ceiling);
-            }
-        }
-    }
-
-    fn bubble_delete(&self, start_dir: AbsolutePath, ceiling: &AbsolutePath) {
-        let mut current = start_dir;
-        loop {
-            if !current.starts_with(ceiling) {
-                break;
-            }
-            // Attempt removal; stop if not empty or other error
-            match std::fs::remove_dir(&current) {
-                Ok(_) => {
-                    if current == *ceiling {
-                        break;
-                    }
-                    match current.parent() {
-                        Some(p) => current = p,
-                        None => break,
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    }
-
-    async fn handle_move(
-        &mut self,
-        old: AbsolutePath,
-        new: CanonicalPath,
-    ) -> Result<(), SecretError> {
-        if let Some((from_dst, to_dst)) = self.registry.try_rebase(&old, &new.clone().into()) {
-            debug!(?from_dst, ?to_dst, "attempting optimistic rename");
-
-            if let Some(p) = to_dst.parent() {
-                tokio::fs::create_dir_all(p).await?;
-            }
-
-            match tokio::fs::rename(&from_dst, &to_dst).await {
-                Ok(_) => {
-                    debug!(?old, ?new, "moved");
-                    // Cleanup old parent dirs
-                    if let Some(parent) = from_dst.parent()
-                        && let Some(ceiling) = self.registry.resolve(old.clone())
-                        && let Some(ceil_parent) = ceiling.parent()
-                    {
-                        self.bubble_delete(parent, &ceil_parent);
-                    }
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!(error=?e, "move failed; falling back to reinjection");
-                    // rollback registry state
-                    self.registry.remove(&new.clone().into());
-                    if from_dst.exists() {
-                        let _ = tokio::fs::remove_file(&from_dst).await;
-                    }
-                }
-            }
-        }
-
-        // Fallback
-        debug!(?old, ?new, "fallback move via remove + write");
-        self.handle_remove(old)?;
-        self.handle_write(new).await?;
-
-        Ok(())
-    }
-
-    async fn handle_write(&mut self, src: CanonicalPath) -> Result<(), SecretError> {
-        if src.is_dir() {
-            debug!(?src, "directory write event; scanning for children");
-            let entries: Vec<PathBuf> = walkdir::WalkDir::new(&src)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-                .map(|e| e.path().to_path_buf())
-                .collect();
-
-            for entry in entries {
-                if let Ok(canon_entry) = CanonicalPath::try_new(entry) {
-                    // Pinning is required for async recursion
-                    Box::pin(self.handle_write(canon_entry)).await?;
-                }
-            }
-            return Ok(());
-        }
-
-        match self.registry.upsert(src.into())? {
-            Some(file) => {
-                self.process(&file).await?;
-            }
-            None => {
-                // File ignored
-            }
-        }
-        Ok(())
+        report.failure.map_or(Ok(()), Err)
     }
 }
 
-/// File system watch handler for SecretFileManager.
-///
-/// It responds to file system events by updating or removing
-/// the corresponding secret files as needed. Its purpose is to
-/// reflect changes in template source files to the managed secret files.
+fn report(conflict: &Conflict) {
+    let blocker: &dyn std::fmt::Display = match &conflict.blocker {
+        Blocker::Claim(input) => input,
+        Blocker::Tree(source) => source,
+    };
+    warn!(
+        source = %conflict.blocked.input,
+        destination = ?conflict.dest,
+        held_by = %blocker,
+        "destination is already taken; the source stays unpublished until it is free"
+    );
+}
+
+/// An event only says where to look. What is published follows from the
+/// disk.
 #[async_trait]
 impl EventHandler for SecretFileManager {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        self.sources()
-    }
-
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        for event in events {
-            let result = match event {
-                FsEvent::Write(src) => match src.canonicalize() {
-                    Ok(canon) => self.handle_write(canon).await,
-                    Err(e) => {
-                        debug!(?src, "write/create event for missing file; ignoring: {}", e);
-                        Ok(())
-                    }
-                },
-                FsEvent::Remove(src) => self.handle_remove(src),
-
-                FsEvent::Move { from, to } => {
-                    match to.canonicalize() {
-                        Ok(new_canon) => self.handle_move(from, new_canon).await,
-                        Err(e) => {
-                            // Moved to path is missing. Treat as a delete of old file.
-                            debug!(
-                                ?to,
-                                "move destination missing; downgrading to remove: {}", e
-                            );
-                            self.handle_remove(from)
-                        }
-                    }
-                }
-            };
-
-            if let Err(e) = result {
-                warn!(error = ?e, "failed to process fs event");
+    fn watches(&self) -> Watches {
+        let mut watches = Watches::default();
+        for route in self.registry.routes().iter() {
+            match route {
+                Route::Tree { source, .. } => watches.tree(source.clone()),
+                Route::File { source, .. } => watches.file(source.clone()),
+                Route::Inline { .. } => {}
             }
         }
+        watches
+    }
+
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+        let changed: BTreeSet<AbsolutePath> = if changes.everything() {
+            self.registry.renew();
+            self.sources().into_iter().collect()
+        } else {
+            let routes = self.registry.routes();
+            let affected: BTreeSet<AbsolutePath> = changes
+                .touched()
+                .flat_map(|path| routes.affected_by(path.clone()))
+                .collect();
+            // A watched directory also reports files that no route reads.
+            if affected.is_empty() {
+                return Ok(Handled::Ignored);
+            }
+            affected
+        };
+
+        let surveys = tokio::task::spawn_blocking(move || Survey::of_all(changed)).await;
+        let surveys = match surveys {
+            Ok(surveys) => surveys,
+            Err(e) => {
+                warn!(error = %e, "could not look at the changed sources");
+                return Ok(Handled::Acted);
+            }
+        };
+
+        for survey in &surveys {
+            for hidden in survey.unseen() {
+                warn!(path = ?hidden, "could not look for templates here; keeping what is published");
+            }
+            self.registry.observe(survey);
+        }
+
+        self.catch_up().await;
+        Ok(Handled::Acted)
+    }
+
+    fn unfinished(&self) -> bool {
+        self.registry.unfinished()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.catch_up().await;
         Ok(())
     }
 }
@@ -422,24 +242,28 @@ impl EventHandler for SecretFileManager {
 mod tests {
     use super::*;
     use crate::secrets::MemSize;
-    use std::path::Path;
     use std::str::FromStr;
 
     #[test]
-    fn secret_value_sanitization() {
-        let root = AbsolutePath::new("/");
+    fn structure_rejects_absolute_dest_inside_mapped_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("templates");
+        std::fs::create_dir(&dir).unwrap();
 
-        let v = SecretFile::from_template("Db_Password".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/Db_Password"));
+        let inside = format!("{}/generated={{{{ bao://x }}}}", dir.display());
+        let config = SecretManagerConfig {
+            secrets: [format!("mapped/=@{}/", dir.display()), inside]
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+            out: AbsolutePath::new("/out"),
+            ..SecretManagerConfig::default()
+        };
 
-        let v = SecretFile::from_template("A/B/C".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/ABC"));
-
-        let v = SecretFile::from_template("weird name".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/weird name"));
-
-        let v = SecretFile::from_template("..//--__".to_string(), "".to_string(), &root);
-        assert_eq!(v.dest(), Path::new("/..--__"));
+        assert!(matches!(
+            InjectionPlan::new(config, []),
+            Err(SecretError::Loop { .. })
+        ));
     }
 
     #[test]

@@ -1,18 +1,14 @@
 //! Defines the 1Password (op) secret reference type and its parsing logic.
-use super::{Extract, ReferenceSyntax, SecretReference};
+use super::{Extract, ReferenceUrl, SecretReference, UrlReference, UrlReferenceError, url_syntax};
 use percent_encoding::percent_decode_str;
 use std::str::FromStr;
 use thiserror::Error;
 
 #[cfg(any(feature = "op", feature = "connect"))]
+/// Messages never quote the text that failed to parse. Whatever opens with
+/// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum OpParseError {
-    #[error("reference must start with 'op://'")]
-    InvalidScheme,
-
-    #[error("invalid URL structure: {0}")]
-    UrlParse(#[from] url::ParseError),
-
     #[error("missing vault name")]
     MissingVault,
 
@@ -41,15 +37,18 @@ pub struct OpReference {
 }
 
 impl FromStr for OpReference {
-    type Err = OpParseError;
+    type Err = UrlReferenceError<OpParseError>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if !s.starts_with("op://") {
-            return Err(OpParseError::InvalidScheme);
-        }
+        url_syntax::parse(s)
+    }
+}
 
-        let url = url::Url::parse(s)?;
+impl UrlReference for OpReference {
+    const SCHEME: &'static str = "op";
+    type Err = OpParseError;
 
+    fn from_url(url: &ReferenceUrl<'_>) -> Result<Self, Self::Err> {
         let host_str = url.host_str().ok_or(OpParseError::MissingVault)?;
         let vault = percent_decode_str(host_str)
             .decode_utf8()
@@ -84,7 +83,7 @@ impl FromStr for OpReference {
         }
 
         Ok(Self {
-            raw: s.to_string(),
+            raw: url.as_written().to_string(),
             vault,
             item: item.to_string(),
             section: section.map(|s| s.to_string()),
@@ -96,18 +95,6 @@ impl FromStr for OpReference {
 impl From<OpReference> for SecretReference {
     fn from(r: OpReference) -> Self {
         Self::OnePassword(r)
-    }
-}
-
-impl ReferenceSyntax for OpReference {
-    fn try_parse(raw: &str) -> Option<Self> {
-        Self::from_str(raw)
-            .inspect_err(|e| {
-                if !matches!(e, OpParseError::InvalidScheme) {
-                    tracing::warn!("Invalid Infisical reference '{}': {}", raw, e);
-                }
-            })
-            .ok()
     }
 }
 
@@ -136,6 +123,14 @@ impl std::fmt::Display for OpReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_parse_never_quotes_the_text() {
+        for text in ["op://vault/item\nPASSWORD=marker", "op://marker"] {
+            let error = OpReference::from_str(text).expect_err(text).to_string();
+            assert!(!error.to_lowercase().contains("marker"), "{error}");
+        }
+    }
 
     #[test]
     fn test_parse_op_2_segment() {

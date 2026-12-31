@@ -17,6 +17,8 @@ mod config;
 mod exec;
 mod healthcheck;
 mod inject;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "volume")]
 #[cfg(target_os = "linux")]
 mod volume;
@@ -58,12 +60,21 @@ pub enum Command {
     /// Example:
     ///
     /// ```sh
-    /// locket inject --provider bws --bws-token=file:/path/to/token \ # Select the BWS provider
-    ///     --out /run/secrets/locket \ # Default output directory
-    ///     --secret=/path/to/secrets.yaml \ # An anonymous secret file, placed in `/run/secrets/locket/secrets.yaml`
-    ///     --secret=auth_key=@key.pem \ # A named secret file, placed in `/run/secrets/locket/auth_key`
-    ///     --map ./tpl:/run/secrets/locket/mapped \ # Maps all templates in `./tpl/` directory to secrets in `/run/secrets/locket/mapped`
+    /// locket inject --provider op --op-token file:/path/to/token \
+    ///     --out /run/secrets/locket \
+    ///     --secret "db_pass={{ op://vault/db/password }}" \
+    ///     --secret "db/db_pass={{ op://vault/db/password }}" \
+    ///     --secret auth_key=@key.pem \
+    ///     --secret @/path/to/secrets.yaml \
+    ///     --secret /run/secrets/locket/mapped/=@./tpl/
     /// ```
+    ///
+    /// With `--out /run/secrets/locket`, this writes:
+    ///
+    /// - `db_pass` and `db/db_pass` from inline templates
+    /// - `auth_key` from the template file `key.pem`
+    /// - `secrets.yaml`, named after its template file
+    /// - every template under `./tpl/` into `mapped/`
     #[clap(verbatim_doc_comment)]
     Inject(LayeredArgs<InjectArgs>),
 
@@ -73,9 +84,10 @@ pub enum Command {
     /// Example:
     ///
     /// ```sh
-    /// locket exec --provider bws --bws-token=file:/path/to/token \
-    ///     -e locket.env -e OVERRIDE={{ reference }}
-    ///     --map ./tpl/config:/app/config \
+    /// locket exec --provider op --op-token file:/path/to/token \
+    ///     --env-file locket.env \
+    ///     -e "OVERRIDE={{ op://vault/app/override }}" \
+    ///     --secret /app/config/=@./tpl/config/ \
     ///     -- docker compose up -d
     /// ```
     #[cfg(feature = "exec")]

@@ -80,9 +80,9 @@ locket inject --provider bao \
   --bao-secret-id file:/path/to/secret-id \
   --out /run/secrets/locket \
   --secret "name={{bao://secret/app/prod/db-password}}" \
-  --secret /path/to/secrets.yaml \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 ## Example Sidecar Configuration
@@ -106,6 +106,7 @@ services:
       - "--bao-url=https://openbao.example.com"
       - "--bao-role-id=00000000-0000-0000-0000-000000000000"
       - "--bao-secret-id=file:/run/secrets/bao_secret_id"
+      - "--secret=@/templates/"
 secrets:
   bao_secret_id:
     file: /etc/tokens/bao-secret-id

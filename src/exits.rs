@@ -20,25 +20,14 @@ impl Termination for LocketExitCode {
 impl LocketExitCode {
     fn exit_code(&self) -> u8 {
         match &self.0 {
-            LocketError::Secret(e) => match e {
-                SecretError::Io(_) => sysexits::ExitCode::IoErr.into(),
-                SecretError::Provider(_) => sysexits::ExitCode::Config.into(),
-                SecretError::Task(_) => sysexits::ExitCode::Software.into(),
-                SecretError::SourceTooLarge { .. } => sysexits::ExitCode::DataErr.into(),
-                SecretError::Collision { .. } => sysexits::ExitCode::Usage.into(),
-                SecretError::StructureConflict { .. } => sysexits::ExitCode::Usage.into(),
-                SecretError::SourceMissing(_) => sysexits::ExitCode::NoInput.into(),
-                SecretError::Loop { .. } => sysexits::ExitCode::Usage.into(),
-                SecretError::Destructive { .. } => sysexits::ExitCode::Usage.into(),
-                SecretError::NoParent(_) => sysexits::ExitCode::IoErr.into(),
-                SecretError::Parse(_) => sysexits::ExitCode::DataErr.into(),
-                SecretError::Write(_) => sysexits::ExitCode::IoErr.into(),
-            },
+            LocketError::Secret(e) => Self::secret_exit_code(e),
             LocketError::Provider(e) => match e {
                 ProviderError::Network(_) => sysexits::ExitCode::Unavailable.into(),
                 ProviderError::NotFound(_) => sysexits::ExitCode::NoInput.into(),
                 ProviderError::Unauthorized(_) => sysexits::ExitCode::NoPerm.into(),
-                ProviderError::RateLimit => sysexits::ExitCode::TempFail.into(),
+                ProviderError::RateLimit
+                | ProviderError::TimedOut(_)
+                | ProviderError::Interrupted => sysexits::ExitCode::TempFail.into(),
                 ProviderError::Other(_) => sysexits::ExitCode::Software.into(),
                 ProviderError::InvalidConfig(_) => sysexits::ExitCode::Config.into(),
                 ProviderError::Io(_) => sysexits::ExitCode::IoErr.into(),
@@ -56,6 +45,8 @@ impl LocketExitCode {
             LocketError::Handler(e) => Self::handler_exit_code(e),
             LocketError::Health(e) => match e {
                 locket::health::HealthError::Unhealthy => 1,
+                locket::health::HealthError::Occupied(_) => sysexits::ExitCode::Config.into(),
+                locket::health::HealthError::Write(_) => sysexits::ExitCode::IoErr.into(),
                 locket::health::HealthError::Io(_) => sysexits::ExitCode::IoErr.into(),
             },
 
@@ -78,10 +69,11 @@ impl LocketExitCode {
 
             #[cfg(any(feature = "exec", feature = "compose"))]
             LocketError::Env(e) => match e {
-                locket::env::EnvError::Io(_) => sysexits::ExitCode::IoErr.into(),
-                locket::env::EnvError::Secret(_) => sysexits::ExitCode::Config.into(),
+                locket::env::EnvError::Secret(e) => Self::secret_exit_code(e),
                 locket::env::EnvError::Provider(_) => sysexits::ExitCode::Unavailable.into(),
-                locket::env::EnvError::Parse(_) => sysexits::ExitCode::DataErr.into(),
+                locket::env::EnvError::Syntax { .. } => sysexits::ExitCode::DataErr.into(),
+                locket::env::EnvError::Binding(_) => sysexits::ExitCode::Usage.into(),
+                locket::env::EnvError::InvalidKey { .. } => sysexits::ExitCode::DataErr.into(),
                 locket::env::EnvError::Join(_) => sysexits::ExitCode::Software.into(),
             },
 
@@ -89,6 +81,29 @@ impl LocketExitCode {
             LocketError::Logging(_) => sysexits::ExitCode::Config.into(),
             LocketError::Config(_) => sysexits::ExitCode::Config.into(),
             LocketError::Validation(_) => sysexits::ExitCode::DataErr.into(),
+        }
+    }
+
+    fn secret_exit_code(e: &SecretError) -> u8 {
+        match e {
+            SecretError::Io(_) => sysexits::ExitCode::IoErr.into(),
+            SecretError::Provider(_) => sysexits::ExitCode::Config.into(),
+            SecretError::Task(_) => sysexits::ExitCode::Software.into(),
+            SecretError::SourceTooLarge { .. } => sysexits::ExitCode::DataErr.into(),
+            SecretError::Collision { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::StructureConflict { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::SourceMissing(_) => sysexits::ExitCode::NoInput.into(),
+            SecretError::UnsupportedSource(_) => sysexits::ExitCode::DataErr.into(),
+            SecretError::NotRegularFile(_) => sysexits::ExitCode::DataErr.into(),
+            SecretError::InvalidUtf8(_) => sysexits::ExitCode::DataErr.into(),
+            SecretError::Loop { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::Destructive { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::Overwrite { .. } => sysexits::ExitCode::Usage.into(),
+            SecretError::NoBindings => sysexits::ExitCode::Usage.into(),
+            SecretError::Lookup(_) => sysexits::ExitCode::IoErr.into(),
+            SecretError::Binding(_) => sysexits::ExitCode::Usage.into(),
+            SecretError::Parse(_) => sysexits::ExitCode::DataErr.into(),
+            SecretError::Write(_) => sysexits::ExitCode::IoErr.into(),
         }
     }
 
@@ -108,10 +123,6 @@ impl LocketExitCode {
             }
             HandlerError::Signaled => 128 + 15,
             HandlerError::Interrupted => sysexits::ExitCode::Ok.into(),
-            #[cfg(any(feature = "exec", feature = "compose"))]
-            HandlerError::Process(e) => Self::process_exit_code(e),
-            #[cfg(any(feature = "exec", feature = "compose"))]
-            HandlerError::Env(_) => sysexits::ExitCode::Config.into(),
         }
     }
 

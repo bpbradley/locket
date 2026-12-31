@@ -6,13 +6,13 @@
 //! and restarts the child process when relevant changes occur.
 
 use crate::{
+    binding::EnvKey,
     env::{EnvError, EnvManager},
-    events::{EventHandler, FsEvent, HandlerError, wait_for_signal},
-    path::AbsolutePath,
-    secrets::SecretKey,
+    events::{Changes, EventHandler, Handled, HandlerError, Watches},
+    provider::ProviderError,
 };
 use async_trait::async_trait;
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture};
 use nix::sys::{
     signal::{self, Signal},
     termios::{SetArg, Termios, tcgetattr, tcsetattr},
@@ -32,6 +32,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 /// Errors specific to process lifecycle management.
@@ -194,11 +195,15 @@ pub struct ProcessManager {
     env: EnvManager,
     cmd: ShellCommand,
     env_hash: u64,
+    /// Whether the env files changed and could not be resolved since.
+    stale: bool,
     state: ProcessState,
     /// Saved terminal state (for restoring TTY after child exit).
     termios: Option<Mutex<Termios>>,
     interactive: bool,
     timeout: Duration,
+    /// No child is started once this is cancelled.
+    stopping: CancellationToken,
 }
 
 impl ProcessManager {
@@ -207,6 +212,7 @@ impl ProcessManager {
         cmd: ShellCommand,
         interactive: bool,
         timeout: impl Into<Duration>,
+        stopping: CancellationToken,
     ) -> Self {
         let termios = if interactive {
             tcgetattr(std::io::stdin()).ok().map(Mutex::new)
@@ -217,14 +223,16 @@ impl ProcessManager {
             env,
             cmd,
             env_hash: 0,
+            stale: false,
             state: ProcessState::Idle,
             termios,
             interactive,
             timeout: timeout.into(),
+            stopping,
         }
     }
 
-    fn hash_env(map: &HashMap<SecretKey, secrecy::SecretString>) -> u64 {
+    fn hash_env(map: &HashMap<EnvKey, secrecy::SecretString>) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut keys: Vec<_> = map.keys().collect();
         keys.sort();
@@ -291,9 +299,13 @@ impl ProcessManager {
 
     async fn restart(
         &mut self,
-        env_map: &HashMap<SecretKey, secrecy::SecretString>,
+        env_map: &HashMap<EnvKey, secrecy::SecretString>,
     ) -> Result<(), ProcessError> {
         self.stop().await;
+        if self.stopping.is_cancelled() {
+            debug!("asked to stop; the command is not started again");
+            return Ok(());
+        }
 
         let mut command = Command::new(&self.cmd.program);
         command.args(&self.cmd.args);
@@ -361,6 +373,44 @@ impl ProcessManager {
         self.env_hash = Self::hash_env(&env);
         self.restart(&env).await?;
         Ok(())
+    }
+
+    /// Restarts the child if its environment has changed. One that cannot be
+    /// resolved leaves the child as it is.
+    async fn refresh(&mut self) {
+        let resolved = match self.env.reload().await {
+            Ok(resolved) => resolved,
+            Err(EnvError::Provider(ProviderError::Interrupted)) => {
+                debug!("stopped before the environment was reloaded");
+                return;
+            }
+            Err(e) => {
+                error!("Failed to reload environment: {}", e);
+                return;
+            }
+        };
+        self.stale = false;
+
+        let new_hash = Self::hash_env(&resolved);
+        if new_hash == self.env_hash {
+            debug!("Files changed but resolved environment is identical; skipping restart");
+            return;
+        }
+        if self.has_exited() {
+            debug!("the command has ended by itself; it is not started again");
+            return;
+        }
+        self.env_hash = new_hash;
+        info!("Environment changed, restarting process...");
+
+        if let Err(e) = self.restart(&resolved).await {
+            error!("Failed to restart process: {}", e);
+        }
+    }
+
+    /// Whether [`EventHandler::wait`] has an exit to report.
+    fn has_exited(&self) -> bool {
+        matches!(&self.state, ProcessState::Running { exit_rx, .. } if exit_rx.borrow().is_some())
     }
 
     pub async fn stop(&mut self) {
@@ -454,69 +504,137 @@ impl Drop for ProcessManager {
 
 #[async_trait]
 impl EventHandler for ProcessManager {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        self.env.files()
+    fn watches(&self) -> Watches {
+        let mut watches = Watches::default();
+        for file in self.env.files() {
+            watches.file(file.clone());
+        }
+        watches
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        if events.is_empty() {
-            return Ok(());
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+        if !changes.affects(|path| self.env.tracks(path)) {
+            return Ok(Handled::Ignored);
         }
-        match self.env.resolve().await {
-            Ok(resolved) => {
-                let new_hash = Self::hash_env(&resolved);
-                if new_hash != self.env_hash {
-                    self.env_hash = new_hash;
-                    tracing::info!(
-                        "Environment changed ({} events), restarting process...",
-                        events.len()
-                    );
+        self.stale = true;
+        self.refresh().await;
+        Ok(Handled::Acted)
+    }
 
-                    if let Err(e) = self.restart(&resolved).await {
-                        error!("Failed to restart process: {}", e);
-                    }
-                } else {
-                    debug!("Files changed but resolved environment is identical; skipping restart");
-                }
-            }
-            Err(e) => {
-                // Log but don't crash the watcher loop
-                error!("Failed to reload environment: {}", e);
-            }
+    fn unfinished(&self) -> bool {
+        self.stale
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        if self.stale {
+            self.refresh().await;
         }
         Ok(())
     }
 
+    /// Completes when the child exits.
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
-        let os_signal = wait_for_signal(self.interactive);
-
-        match &self.state {
-            ProcessState::Running { exit_rx, .. } => {
-                let mut rx = exit_rx.clone();
-                let child_exit = async move {
-                    let _ = rx.wait_for(|val| val.is_some()).await;
-                    *rx.borrow()
-                };
-
-                Box::pin(async move {
-                    tokio::select! {
-                        Some(status) = child_exit => {
-                            HandlerError::from_status(status)
-                        }
-                        _ = os_signal => {
-                            Ok(())
-                        }
-                    }
-                })
+        let ProcessState::Running { exit_rx, .. } = &self.state else {
+            return Box::pin(future::pending());
+        };
+        let mut rx = exit_rx.clone();
+        Box::pin(async move {
+            let _ = rx.wait_for(|val| val.is_some()).await;
+            let status = *rx.borrow();
+            match status {
+                Some(status) => HandlerError::from_status(status),
+                None => future::pending().await,
             }
-            ProcessState::Idle => Box::pin(async move {
-                os_signal.await;
-                Ok(())
-            }),
-        }
+        })
     }
 
     async fn cleanup(&mut self) {
         self.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::EnvPlan;
+    use crate::events::FsEvent;
+    use crate::path::AbsolutePath;
+    use crate::testing::{Fixture, MockProvider, wait_for_content};
+    use std::path::Path;
+
+    /// Runs `script` with the environment in `env_file`.
+    fn command(env_file: &Path, script: String, stopping: CancellationToken) -> ProcessManager {
+        let plan = EnvPlan::new(vec![format!("@{}", env_file.display()).parse().unwrap()]).unwrap();
+        ProcessManager::new(
+            EnvManager::new(plan, Arc::new(MockProvider::default())),
+            ShellCommand::new("sh".into(), vec!["-c".into(), script]),
+            false,
+            Duration::from_secs(5),
+            stopping,
+        )
+    }
+
+    fn touched(path: &Path) -> Changes {
+        Changes::from_iter([FsEvent::Changed(AbsolutePath::new(path))])
+    }
+
+    #[tokio::test]
+    async fn the_child_restarts_only_when_its_environment_changes() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "FOO=1\n");
+        let starts = fx.root().join("starts");
+        let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
+        let mut process = command(&env_file, record_start, CancellationToken::new());
+        let changed = touched(&env_file);
+        let sibling = touched(&fx.root().join("other.env"));
+
+        process.start().await.unwrap();
+        wait_for_content(&starts, Some("1\n")).await;
+
+        std::fs::write(&env_file, "# rewritten, same variables\nFOO=1\n").unwrap();
+        process.handle(&changed).await.unwrap();
+        std::fs::write(&env_file, "FOO=2\n").unwrap();
+        process.handle(&sibling).await.unwrap();
+        std::fs::write(&env_file, "FOO=3\n").unwrap();
+        process.handle(&changed).await.unwrap();
+
+        // A restart for the unchanged rewrite would have recorded "1" twice,
+        // and one for the file beside the env file would have recorded "2".
+        wait_for_content(&starts, Some("1\n3\n")).await;
+        process.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn a_child_that_has_ended_is_not_started_again() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "STATUS=42\n");
+        let script = "exit $STATUS".to_string();
+        let mut process = command(&env_file, script, CancellationToken::new());
+        process.start().await.unwrap();
+        process.wait().await.unwrap_err();
+
+        std::fs::write(&env_file, "STATUS=0\n").unwrap();
+        process.handle(&touched(&env_file)).await.unwrap();
+
+        let ended = process.wait().await;
+        assert!(
+            matches!(&ended, Err(HandlerError::Exited(status)) if status.code() == Some(42)),
+            "{ended:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_child_is_started_after_a_stop_was_asked_for() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "FOO=1\n");
+        let stopping = CancellationToken::new();
+        let mut process = command(&env_file, "exec sleep 30".to_string(), stopping.clone());
+        process.start().await.unwrap();
+
+        stopping.cancel();
+        std::fs::write(&env_file, "FOO=2\n").unwrap();
+        process.handle(&touched(&env_file)).await.unwrap();
+
+        assert!(matches!(process.state, ProcessState::Idle));
     }
 }

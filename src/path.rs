@@ -5,9 +5,9 @@
 //!
 //! Using these utilities prevents path traversal vulnerabilities when handling user inputs.
 
-use crate::config::parsers::TryFromKv;
 use crate::secrets::SecretError;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -28,10 +28,46 @@ use std::str::FromStr;
 pub struct AbsolutePath(PathBuf);
 
 impl TryFrom<String> for AbsolutePath {
-    type Error = String;
+    type Error = PathError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
         s.parse()
+    }
+}
+
+/// Lexical failures. Nothing here depends on what exists on disk.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("path is empty")]
+    Empty,
+
+    #[error("path contains a NUL byte")]
+    Nul,
+
+    #[error("path cannot contain `..`")]
+    ParentDir,
+
+    #[error("path must be relative")]
+    NotRelative,
+
+    #[error("path is not valid UTF-8")]
+    NotUtf8,
+
+    #[error("path names no file")]
+    NoFileName,
+
+    #[error("relative path cannot be anchored, the working directory is unavailable: {0}")]
+    WorkingDir(std::io::ErrorKind),
+}
+
+pub(crate) fn well_formed(path: &Path) -> Result<(), PathError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        Err(PathError::Empty)
+    } else if bytes.contains(&0) {
+        Err(PathError::Nul)
+    } else {
+        Ok(())
     }
 }
 
@@ -39,8 +75,17 @@ impl AbsolutePath {
     pub fn into_inner(self) -> PathBuf {
         self.0
     }
+    /// For paths already known to be well formed. Text from outside goes
+    /// through [`Self::try_new`].
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self(path.as_ref().absolute())
+    }
+    pub fn try_new(path: impl AsRef<Path>) -> Result<Self, PathError> {
+        let path = path.as_ref();
+        well_formed(path)?;
+        std::path::absolute(path)
+            .map(|anchored| Self(anchored.clean()))
+            .map_err(|e| PathError::WorkingDir(e.kind()))
     }
     /// Accepts `path` only if it is already absolute; relative input
     /// yields `None` instead of being anchored to the working directory.
@@ -54,6 +99,44 @@ impl AbsolutePath {
     pub fn canonicalize(&self) -> Result<CanonicalPath, SecretError> {
         CanonicalPath::try_new(&self.0)
     }
+    /// Unlike [`Self::canonicalize`], the path does not have to exist.
+    pub fn physical(&self) -> Result<PhysicalPath, LookupError> {
+        let mut existing = self.0.as_path();
+        loop {
+            match existing.canonicalize() {
+                Ok(mut resolved) => {
+                    let missing = self
+                        .0
+                        .strip_prefix(existing)
+                        .expect("only ancestors of the path are tried");
+                    if !missing.as_os_str().is_empty() {
+                        resolved.push(missing);
+                    }
+                    return Ok(PhysicalPath(resolved));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // A missing path and a link to a missing target fail
+                    // the same way. Only the link exists in its own right.
+                    if existing.symlink_metadata().is_ok() {
+                        return Err(LookupError::DanglingLink(existing.to_path_buf()));
+                    }
+                    let Some(parent) = existing.parent() else {
+                        return Err(LookupError::Io {
+                            path: existing.to_path_buf(),
+                            source: e,
+                        });
+                    };
+                    existing = parent;
+                }
+                Err(source) => {
+                    return Err(LookupError::Io {
+                        path: existing.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -62,6 +145,12 @@ impl AbsolutePath {
     }
     pub fn join(&self, path: impl AsRef<Path>) -> Self {
         Self::new(self.0.join(path))
+    }
+    /// The part beneath `root` when the path, as written, lies inside it.
+    /// Nothing on disk is consulted.
+    pub fn relative_to(&self, root: &AbsolutePath) -> Option<RelPath> {
+        let relative = self.0.strip_prefix(&root.0).ok()?;
+        RelPath::try_from(relative).ok()
     }
 }
 
@@ -107,6 +196,154 @@ impl From<CanonicalPath> for AbsolutePath {
     }
 }
 
+/// A file together with the directory it must stay inside.
+///
+/// The root is trusted as configured, links included. Nothing beneath it
+/// is trusted. Whoever acts on the file walks down from the root and never
+/// through a symbolic link.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfinedFile {
+    root: AbsolutePath,
+    relative: RelPath,
+}
+
+impl ConfinedFile {
+    pub fn beneath(root: AbsolutePath, relative: RelPath) -> Self {
+        Self { root, relative }
+    }
+
+    /// An exact path, confined to the directory that holds it. Only `/`
+    /// has no such directory.
+    pub fn beside(path: AbsolutePath) -> Result<Self, PathError> {
+        let (Some(root), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(PathError::NoFileName);
+        };
+        let relative = RelPath::try_from(Path::new(name))?;
+        Ok(Self { root, relative })
+    }
+
+    pub fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    pub fn relative(&self) -> &RelPath {
+        &self.relative
+    }
+
+    pub fn path(&self) -> AbsolutePath {
+        self.root.join(&self.relative)
+    }
+}
+
+/// A directory under the rule of [`ConfinedFile`]: the root itself, or a
+/// directory beneath it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfinedDir {
+    root: AbsolutePath,
+    /// `None` for the root itself.
+    relative: Option<RelPath>,
+}
+
+impl ConfinedDir {
+    /// A directory that is its own root.
+    pub fn new(root: AbsolutePath) -> Self {
+        Self {
+            root,
+            relative: None,
+        }
+    }
+
+    pub fn beneath(root: AbsolutePath, relative: RelPath) -> Self {
+        Self {
+            root,
+            relative: Some(relative),
+        }
+    }
+
+    pub fn file(&self, relative: &RelPath) -> ConfinedFile {
+        ConfinedFile {
+            root: self.root.clone(),
+            relative: match &self.relative {
+                Some(dir) => dir.join(relative),
+                None => relative.clone(),
+            },
+        }
+    }
+
+    pub fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    pub fn relative(&self) -> Option<&RelPath> {
+        self.relative.as_ref()
+    }
+
+    pub fn path(&self) -> AbsolutePath {
+        match &self.relative {
+            Some(relative) => self.root.join(relative),
+            None => self.root.clone(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LookupError {
+    #[error("{0:?} is a symbolic link to a target that does not exist")]
+    DanglingLink(PathBuf),
+
+    #[error("cannot resolve {path:?}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Where an absolute path leads on disk: the existing part canonical, the
+/// rest as written. Two paths share a physical path exactly when they
+/// name the same file, so this is the identity for collision checks.
+///
+/// It describes the disk at lookup time. Later operations must still be
+/// confined.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PhysicalPath(PathBuf);
+
+impl PhysicalPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn into_inner(self) -> PathBuf {
+        self.0
+    }
+    /// Whether `other` is this path or lies beneath it.
+    pub fn contains(&self, other: &PhysicalPath) -> bool {
+        other.0.starts_with(&self.0)
+    }
+    /// Where a confined write to `relative` lands, since such a write follows
+    /// no link on the way.
+    pub(crate) fn join(&self, relative: &RelPath) -> Self {
+        Self(self.0.join(relative))
+    }
+}
+
+impl From<CanonicalPath> for PhysicalPath {
+    fn from(canon: CanonicalPath) -> Self {
+        Self(canon.0)
+    }
+}
+
+impl std::borrow::Borrow<Path> for PhysicalPath {
+    fn borrow(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PhysicalPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
 impl From<PathBuf> for AbsolutePath {
     fn from(p: PathBuf) -> Self {
         Self::new(p)
@@ -146,6 +383,81 @@ impl TryFrom<&PathBuf> for CanonicalPath {
 
     fn try_from(p: &PathBuf) -> Result<Self, Self::Error> {
         CanonicalPath::try_new(p)
+    }
+}
+
+/// A relative path with no root and no `..` components.
+///
+/// Joining a `RelPath` onto an absolute root always yields a path inside
+/// that root, making it safe destination material. Invalid input is
+/// rejected, never rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RelPath(PathBuf);
+
+impl RelPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn into_inner(self) -> PathBuf {
+        self.0
+    }
+    pub fn join(&self, relative: &RelPath) -> Self {
+        Self(self.0.join(&relative.0))
+    }
+    pub fn file_name(&self) -> &OsStr {
+        self.0
+            .file_name()
+            .expect("a relative path is never empty and holds only names")
+    }
+}
+
+impl FromStr for RelPath {
+    type Err = PathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(Path::new(s))
+    }
+}
+
+impl TryFrom<&Path> for RelPath {
+    type Error = PathError;
+
+    fn try_from(path: &Path) -> Result<Self, Self::Error> {
+        well_formed(path)?;
+        let mut cleaned = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => cleaned.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => return Err(PathError::ParentDir),
+                Component::RootDir | Component::Prefix(..) => return Err(PathError::NotRelative),
+            }
+        }
+        if cleaned.as_os_str().is_empty() {
+            return Err(PathError::Empty);
+        }
+        Ok(RelPath(cleaned))
+    }
+}
+
+impl TryFrom<String> for RelPath {
+    type Error = PathError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl AsRef<Path> for RelPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RelPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
@@ -211,60 +523,6 @@ impl PathExt for Path {
     }
 }
 
-/// A validated mapping of a source path to a destination path.
-///
-/// Used for mapping secret templates (input) to their materialized locations (output).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PathMapping {
-    #[serde(alias = "source")]
-    src: CanonicalPath,
-    #[serde(alias = "dest")]
-    dst: AbsolutePath,
-}
-
-impl TryFromKv for PathMapping {
-    type Err = SecretError;
-    fn try_from_kv(key: String, val: String) -> Result<Self, SecretError> {
-        let dst = val.parse().map_err(SecretError::Parse)?;
-        PathMapping::try_new(CanonicalPath::try_new(key)?, dst)
-    }
-}
-
-impl PathMapping {
-    /// Creates a new mapping where the source MUST exist.
-    ///
-    /// This calls `canon()` on the source, ensuring it is a valid path on disk.
-    /// The destination does not need to exist, so it is only made absolute.
-    pub fn try_new(src: CanonicalPath, dst: AbsolutePath) -> Result<Self, SecretError> {
-        Ok(Self { src, dst })
-    }
-    pub fn src(&self) -> &CanonicalPath {
-        &self.src
-    }
-    pub fn dst(&self) -> &AbsolutePath {
-        &self.dst
-    }
-}
-
-impl FromStr for PathMapping {
-    type Err = String;
-
-    /// Parse a path mapping from a string of the form "SRC:DST" or "SRC=DST".
-    fn from_str(s: &str) -> Result<PathMapping, String> {
-        let (src, dst) = s
-            .split_once(':')
-            .or_else(|| s.split_once('='))
-            .ok_or_else(|| {
-                format!(
-                    "Invalid mapping format '{}'. Expected SRC:DST or SRC=DST",
-                    s
-                )
-            })?;
-        PathMapping::try_new(CanonicalPath::from_str(src)?, AbsolutePath::from_str(dst)?)
-            .map_err(|e| format!("Failed to create PathMapping '{}': {}", src, e))
-    }
-}
-
 impl Deref for AbsolutePath {
     type Target = Path;
 
@@ -286,14 +544,14 @@ impl std::fmt::Display for AbsolutePath {
 }
 
 impl FromStr for AbsolutePath {
-    type Err = String;
+    type Err = PathError;
 
     // Relative CLI/config input resolves against the working directory,
     // matching standard command-line behavior (`--config ./locket.toml`).
     // Inputs whose base directory must not be assumed go through
     // [`AbsolutePath::strict`] at their call sites instead.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(AbsolutePath(Path::new(s).absolute()))
+        Self::try_new(s)
     }
 }
 
@@ -385,14 +643,36 @@ impl std::borrow::Borrow<Path> for CanonicalPath {
     }
 }
 
-pub fn parse_secret_path(s: &str) -> Result<crate::secrets::Secret, String> {
-    crate::secrets::Secret::from_file(s).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn physical_path_resolves_what_exists_and_keeps_the_rest() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+
+        let physical = |rel: &str| AbsolutePath::new(root.join(rel)).physical();
+
+        assert_eq!(physical("real").unwrap().as_path(), root.join("real"));
+        assert_eq!(
+            physical("alias/new/leaf").unwrap().as_path(),
+            root.join("real/new/leaf")
+        );
+        assert!(matches!(
+            physical("dangling/leaf"),
+            Err(LookupError::DanglingLink(link)) if link == root.join("dangling")
+        ));
+        assert!(matches!(
+            physical("file/leaf"),
+            Err(LookupError::Io { path, .. }) if path == root.join("file/leaf")
+        ));
+    }
 
     #[test]
     fn test_basic_clean() {
@@ -495,23 +775,35 @@ mod tests {
     }
 
     #[test]
-    fn test_mapping_parse() {
-        let tmp = tempdir().unwrap();
-        let src = tmp.path().join("src");
-        std::fs::write(&src, "").unwrap();
-        let src_str = src.to_str().unwrap();
+    fn test_rel_path_accepts_confined_input() {
+        let cases = [
+            ("db_pass", "db_pass"),
+            ("db/db_pass", "db/db_pass"),
+            ("./db/db_pass", "db/db_pass"),
+            ("a/./b", "a/b"),
+            ("a//b", "a/b"),
+        ];
+        for (input, expected) in cases {
+            let rel: RelPath = input.parse().unwrap_or_else(|e| panic!("'{input}': {e}"));
+            assert_eq!(rel.as_path(), Path::new(expected), "input '{input}'");
+        }
+    }
 
-        // Valid parse
-        let s = format!("{}:/dst", src_str);
-        let m = PathMapping::from_str(&s).expect("should parse valid mapping");
-        assert_eq!(m.src(), src.canonicalize().unwrap().as_path());
-        assert_eq!(m.dst(), Path::new("/dst")); // AbsolutePath::new handles the root
-
-        // Invalid format
-        assert!(PathMapping::from_str("garbage").is_err());
-
-        // Missing source file
-        let s_missing = format!("{}_missing:/dst", src_str);
-        assert!(PathMapping::from_str(&s_missing).is_err());
+    #[test]
+    fn test_rel_path_rejects_escapes() {
+        for input in [
+            "..",
+            "../etc/passwd",
+            "a/../b",
+            "/abs/path",
+            "",
+            ".",
+            "a\0b",
+        ] {
+            assert!(
+                RelPath::from_str(input).is_err(),
+                "'{input}' should be rejected"
+            );
+        }
     }
 }

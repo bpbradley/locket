@@ -49,6 +49,14 @@ pub struct InjectArgs {
 
     /// Status file path used for healthchecks.
     ///
+    /// The file is created once the injection at startup has finished, and
+    /// it is removed again at the next start before anything else happens.
+    /// It does not reflect changes applied later in watch mode. Under the
+    /// `ignore` policy it is created even if some secrets failed.
+    ///
+    /// Only a status file is ever replaced or removed. If anything else is
+    /// at the path, it is left as it is and the start fails.
+    ///
     /// If not provided, no status file is created.
     ///
     /// **Docker Default:** `/dev/shm/locket/ready`

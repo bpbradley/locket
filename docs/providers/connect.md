@@ -14,10 +14,10 @@ locket inject --provider op-connect \
   --connect-token file:/path/to/token \
   --connect-host https://connect.example.com \
   --out /run/secrets/locket \
-  --secret name={{op://Vault/Secret/Section/Item}}
-  --secret /path/to/secrets.yaml \
+  --secret "name={{ op://Vault/Secret/Section/Item }}" \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped 
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 ## Example `locket inject` Configuration
@@ -40,6 +40,7 @@ services:
     command: # Or use environment variables
       - "--connect-token=file:/run/secrets/connect_token"
       - "--connect-host=https://connect.example.com"
+      - "--secret=@/templates/"
 secrets:
   connect_token:
     file: /etc/tokens/connect

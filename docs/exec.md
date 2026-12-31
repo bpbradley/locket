@@ -11,9 +11,10 @@ and optionally materialize secrets from template files.
 Example:
 
 ```sh
-locket exec --provider bws --bws-token=file:/path/to/token \
-    -e locket.env -e OVERRIDE={{ reference }}
-    --map ./tpl/config:/app/config \
+locket exec --provider op --op-token file:/path/to/token \
+    --env-file locket.env \
+    -e "OVERRIDE={{ op://vault/app/override }}" \
+    --secret /app/config/=@./tpl/config/ \
     -- docker compose up -d
 ```
 
@@ -25,13 +26,12 @@ locket exec --provider bws --bws-token=file:/path/to/token \
 | `--interactive` | `LOCKET_EXEC_INTERACTIVE` |  | Run the command in interactive mode, attaching stdin/stdout/stderr.<br><br>If not specified, defaults to true in non-watch mode and false in watch mode. <br><br> **Choices:**<br>- `true`<br>- `false` |
 | `--env-files` | `LOCKET_ENV_FILE` |  | Files containing environment variables which may contain secret references |
 | `--env-overrides` | `LOCKET_ENV` |  | Environment variable overrides which may contain secret references |
-| `--map` | `SECRET_MAP` |  | Mapping of source paths to destination paths.<br><br>Maps sources (holding secret templates) to destination paths (where secrets are materialized) in the form `SRC:DST` or `SRC=DST`.<br><br>Multiple mappings can be provided, separated by commas, or supplied multiple times as arguments.<br><br>Example: `--map /templates:/run/secrets/app`<br><br>**CLI Default:** No mappings <br>**Docker Default:** `/templates:/run/secrets/locket` |
-| `--secrets` | `LOCKET_SECRETS` |  | Additional secret values specified as LABEL=SECRET_TEMPLATE<br><br>Multiple values can be provided, separated by commas. Or supplied multiple times as arguments.<br><br>Loading from file is supported via `LABEL=@/path/to/file`.<br><br>Example:<br><br>```sh --secret db_password={{op://..}} --secret api_key={{op://..}} ``` |
+| `--secrets` | `LOCKET_SECRETS` |  | Secret bindings in the form `[DEST=]SOURCE`<br><br>Additional secrets specified generally as DEST=SOURCE. SOURCE is inline template text, or `@path` for a file or directory on disk. DEST is a path relative to `--out`, or an absolute path. A trailing `/` marks a directory destination. Omitting DEST derives it from the source file name.<br><br>Repeat the flag for multiple bindings.<br><br>Example:<br><br>```sh --secret "db_password={{ op://.. }}" --secret "db/db_password={{ op://.. }}" --secret auth_key=@/templates/key.pem --secret /run/secrets/app/=@/templates/app/ --secret @/templates/secrets.yaml ``` |
 | `--user` | `LOCKET_FILE_OWNER` |  | Owner of the file/dir<br><br>Defaults to the running user/group. The running user must have write permissions on the directory to change the owner. |
-| `<cmd>` |  |  | Command to execute with secrets injected into environment<br><br>Must be the last argument(s), following a `--` separator.<br><br>Example: `locket exec -e locket.env -- docker compose up -d` |
+| `<cmd>` |  |  | Command to execute with secrets injected into environment<br><br>Must be the last argument(s), following a `--` separator.<br><br>Example: `locket exec --env-file locket.env -- docker compose up -d` |
 | `--watch` | `LOCKET_EXEC_WATCH` | `false` | Watch mode will monitor for changes to .env files and restart the command if changes are detected <br><br> **Choices:**<br>- `true`<br>- `false` |
 | `--out` | `DEFAULT_SECRET_DIR` | `/run/secrets/locket` | Directory where secret values (literals) are materialized |
-| `--inject-failure-policy` | `INJECT_POLICY` | `passthrough` | Policy for handling injection failures <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: On failure, copy the unmodified secret to destination<br>- `ignore`: On failure, ignore the secret and log a warning |
+| `--inject-failure-policy` | `INJECT_POLICY` | `error` | Policy for handling injection failures <br><br> **Choices:**<br>- `error`: Failures are treated as errors and will abort the process<br>- `passthrough`: If the provider cannot resolve a secret, write its source to the destination unresolved. Any other failure is an error<br>- `ignore`: On failure, ignore the secret and log a warning |
 | `--max-file-size` | `MAX_FILE_SIZE` | `10M` | Maximum allowable size for a template file. Files larger than this will be rejected.<br><br>Supports human-friendly suffixes like K, M, G (e.g. 10M = 10 Megabytes). |
 | `--file-mode` | `LOCKET_FILE_MODE` | `0600` | File permission mode |
 | `--dir-mode` | `LOCKET_DIR_MODE` | `0700` | Directory permission mode |
@@ -106,52 +106,45 @@ watch = false
 env-files = []
 
 # Environment variable overrides which may contain secret references
-# 
+#
 # TOML syntax supports list of strings or map form:
 # List form:
 # env = ["db_password={{..}}", "api_key={{..}}"]
-# 
+#
 # Map form:
 # [env]
 # db_password = "{{..}}"
 # api_key = "{{..}}"
-# 
+#
 env-overrides = []
 
-# Mapping of source paths to destination paths
-# 
-# TOML syntax supports list of strings or map form:
-# List form:
-# map = ["/templates:/run/secrets/app", "/config:/run/secrets/config"]
-# 
-# Map form:
-# [map]
-# source = "/templates"
-# destination = "/run/secrets/app"
-# [map]
-# source = "/config"
-# destination = "/run/secrets/config"
-# 
-map = []
-
-# Additional secret values specified as LABEL=SECRET_TEMPLATE
-# 
-# TOML syntax supports list of strings or map form:
-# List form:
-# secrets = ["db_password={{..}}", "api_key={{..}}"]
-# 
-# Map form:
+# Secret bindings in the form `[DEST=]SOURCE`
+#
+# TOML syntax supports string list, table, or structured forms:
+# List form (CLI syntax):
+# secrets = ["db_password={{..}}", "app/=@/templates/app/"]
+#
+# Table form:
 # [secrets]
 # db_password = "{{..}}"
-# api_key = "{{..}}"
-# 
+# "db/db_password" = "{{..}}"
+#
+# Structured form:
+# [[secrets]]
+# dst = "db/db_password"
+# template = "{{..}}"
+#
+# [[secrets]]
+# dst = "/run/secrets/app/"
+# file = "/templates/app"
+#
 secrets = []
 
 # Directory where secret values (literals) are materialized
 out = "/run/secrets/locket"
 
 # Policy for handling injection failures
-inject-failure-policy = "passthrough"
+inject-failure-policy = "error"
 
 # Maximum allowable size for a template file. Files larger than this will be rejected
 max-file-size = "10M"

@@ -9,17 +9,19 @@
 //! event consumers (like a process manager or template renderer).
 
 use crate::path::AbsolutePath;
-#[cfg(any(feature = "exec", feature = "compose"))]
-use crate::{env::EnvError, process::ProcessError};
 use crate::{provider::ProviderError, secrets::SecretError};
 use async_trait::async_trait;
-use futures::future::BoxFuture;
-use indexmap::IndexMap;
+use futures::future::{self, BoxFuture};
+use std::collections::BTreeSet;
 use std::process::ExitStatus;
 use thiserror::Error;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
+
+mod watches;
+
+pub use watches::{Depth, Watches};
 
 /// A unified error type for the event loop.
 ///
@@ -28,19 +30,11 @@ use tracing::{debug, info};
 /// event loop can reason about to decide whether to continue, retry, or abort.
 #[derive(Debug, Error)]
 pub enum HandlerError {
-    #[cfg(any(feature = "exec", feature = "compose"))]
-    #[error(transparent)]
-    Env(#[from] EnvError),
-
     #[error(transparent)]
     Secret(#[from] SecretError),
 
     #[error(transparent)]
     Provider(#[from] ProviderError),
-
-    #[cfg(any(feature = "exec", feature = "compose"))]
-    #[error(transparent)]
-    Process(#[from] ProcessError),
 
     #[error("Process I/O error")]
     Io(#[from] std::io::Error),
@@ -66,42 +60,62 @@ impl HandlerError {
     }
 }
 
+/// Whether a batch concerned a handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handled {
+    /// Nothing it reads was touched, so it did nothing.
+    Ignored,
+    /// It acted on the batch, successfully or not.
+    Acted,
+}
+
 /// The primary interface for components that participate in the event loop.
 ///
 /// Implementors of this trait are reactors. They define the scope of
-/// interest (`paths`) and the logic to execute when the state changes (`handle`).
+/// interest (`watches`) and the logic to execute when the state changes (`handle`).
 #[async_trait]
 pub trait EventHandler: Send + Sync {
-    /// Defines the scope of resources this handler is interested in.
+    /// What this handler wants reports about.
     ///
     /// The event loop uses this to configure the underlying monitors (e.g., `inotify`).
-    /// The handler must guarantee that these resources are valid targets for monitoring.
-    fn paths(&self) -> Vec<AbsolutePath>;
+    /// A watched directory reports more than the handler reads, so `handle`
+    /// has to pick out the paths it cares about.
+    fn watches(&self) -> Watches;
 
-    /// Reacts to a batch of events.
-    ///
-    /// This is the core logic of the reactor. It receives a stable, coalesced list
-    /// of changes which must be processed.
+    /// Reacts to what one quiet period left behind.
     ///
     /// # Errors
-    /// * **Ok(()):** The event was handled (successfully or not), and the reactor
+    /// * **Ok(Handled):** The event was handled (successfully or not), and the reactor
     ///   remains in a valid state to process future events. Transient failures
     ///   should be logged internally and return `Ok`.
     /// * **Err(HandlerError):** The reactor has encountered a fatal, unrecoverable
     ///   state. The event loop should terminate.
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError>;
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError>;
 
     /// A future that resolves when the event loop should exit.
     ///
     /// This allows the reactor to proactively control the application lifecycle,
     /// such as when a managed child process exits or a specific completion condition is met.
     ///
-    /// The default implementation waits for OS termination signals (SIGINT/SIGTERM).
+    /// The loop asks again after every call, so what completes this has to
+    /// last. A signal does not, see [`cancel_on_signal`].
+    ///
+    /// The default implementation never completes.
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
-        Box::pin(async move {
-            wait_for_signal(false).await;
-            Ok(())
-        })
+        Box::pin(future::pending())
+    }
+
+    /// Whether something failed that may succeed later. The event loop then
+    /// calls [`EventHandler::retry`] a few times, even if nothing changes on
+    /// disk.
+    fn unfinished(&self) -> bool {
+        false
+    }
+
+    /// Takes up whatever is unfinished. The event loop decides when, so this
+    /// never has to sleep.
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        Ok(())
     }
 
     /// Performs teardown and resource release.
@@ -125,12 +139,12 @@ impl<H: EventHandler> StoppableHandler<H> {
 
 #[async_trait]
 impl<H: EventHandler> EventHandler for StoppableHandler<H> {
-    fn paths(&self) -> Vec<crate::path::AbsolutePath> {
-        self.inner.paths()
+    fn watches(&self) -> Watches {
+        self.inner.watches()
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        self.inner.handle(events).await
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+        self.inner.handle(changes).await
     }
 
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
@@ -138,14 +152,23 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
         let inner_wait = self.inner.wait();
         Box::pin(async move {
             tokio::select! {
-                res = inner_wait => {
-                    res
-                }
+                biased;
                 _ = token.cancelled() => {
                     Ok(())
                 }
+                res = inner_wait => {
+                    res
+                }
             }
         })
+    }
+
+    fn unfinished(&self) -> bool {
+        self.inner.unfinished()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.inner.retry().await
     }
 
     async fn cleanup(&mut self) {
@@ -153,190 +176,181 @@ impl<H: EventHandler> EventHandler for StoppableHandler<H> {
     }
 }
 
-/// Represents an actionable change in the monitored environment.
-///
-/// Currently focused on filesystem changes, as this is the only relevant event source.
-/// It is broadly a unit of work for the event loop.
+/// One report from the filesystem monitor.
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq, Clone)]
 pub enum FsEvent {
-    /// A resource has been modified or created and is ready for processing.
-    Write(AbsolutePath),
-    /// A resource has been removed.
-    Remove(AbsolutePath),
-    /// A resource has changed location.
-    Move {
-        from: AbsolutePath,
-        to: AbsolutePath,
-    },
+    /// Something appeared, changed or went away at this path.
+    Changed(AbsolutePath),
+    /// Reports were lost, so anything may have changed.
+    Overflow,
 }
 
-impl FsEvent {
-    /// Checks if any path involved in this event satisfies the given predicate.
+/// What one quiet period left behind. It says where to look, never what
+/// is there now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    touched: BTreeSet<AbsolutePath>,
+    everything: bool,
+}
+
+impl Changes {
+    /// Every path a report named, both ends of every rename included.
+    pub fn touched(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.touched.iter()
+    }
+
+    /// The touched paths that are not beneath another one. Enough for
+    /// whoever looks at a path together with everything beneath it.
+    pub fn outermost(&self) -> impl Iterator<Item = &AbsolutePath> {
+        // Paths order by component, so everything beneath a path follows it
+        // directly.
+        let mut top: Option<&AbsolutePath> = None;
+        self.touched.iter().filter(move |path| {
+            let beneath = top.is_some_and(|top| path.starts_with(top));
+            if !beneath {
+                top = Some(path);
+            }
+            !beneath
+        })
+    }
+
+    /// Reports were lost, so the touched paths are not all there is.
+    pub fn everything(&self) -> bool {
+        self.everything
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.everything && self.touched.is_empty()
+    }
+
+    /// Whether anything may have happened at a path that satisfies `check`.
     pub fn affects(&self, check: impl Fn(&AbsolutePath) -> bool) -> bool {
-        match self {
-            Self::Write(p) | Self::Remove(p) => check(p),
-            Self::Move { from, to } => check(from) || check(to),
-        }
+        self.everything || self.touched.iter().any(check)
     }
 }
 
-/// Registry to collect and coalesce filesystem events.
-///
-/// It ensures that if a file is written, moved, and then deleted within the
-/// processing window, the handler sees only the relevant outcome.
+impl FromIterator<FsEvent> for Changes {
+    fn from_iter<I: IntoIterator<Item = FsEvent>>(events: I) -> Self {
+        let mut registry = FsEventRegistry::new();
+        events
+            .into_iter()
+            .for_each(|event| registry.register(event));
+        registry.drain()
+    }
+}
+
+/// Collects the reports of one quiet period into [`Changes`].
+#[derive(Debug, Default)]
 pub struct FsEventRegistry {
-    map: IndexMap<AbsolutePath, FsEvent>,
+    touched: BTreeSet<AbsolutePath>,
+    overflowed: bool,
 }
 
 impl FsEventRegistry {
     pub fn new() -> Self {
-        Self {
-            map: IndexMap::new(),
-        }
+        Self::default()
     }
 
-    /// Update the registry with a new event
     pub fn register(&mut self, event: FsEvent) {
         match event {
-            FsEvent::Write(ref path) => {
-                self.update(path.clone(), event);
+            FsEvent::Changed(path) => {
+                self.touched.insert(path);
             }
-            FsEvent::Remove(ref path) => {
-                self.update(path.clone(), event);
-            }
-            FsEvent::Move { ref from, ref to } => {
-                self.handle_move(from.clone(), to.clone());
-            }
+            FsEvent::Overflow => self.overflowed = true,
         }
     }
 
-    /// Handle a move event by resolving it against existing events in the registry
-    /// to produce the correct resultant event. This handler attempts to logically resolve the eventual
-    /// state of the file after a move, considering prior writes or moves.
-    fn handle_move(&mut self, from: AbsolutePath, to: AbsolutePath) {
-        // Resolve what the event for 'to' should be, based on the state of 'from'.
-        let event = match self.map.get(&from) {
-            // Write(A) -> Move(A->B) === Write(B).
-            Some(FsEvent::Write(_)) => FsEvent::Write(to.clone()),
-
-            // Move(Origin->A) -> Move(A->B) === Move(Origin->B).
-            Some(FsEvent::Move { from: origin, .. }) => FsEvent::Move {
-                from: origin.clone(),
-                to: to.clone(),
-            },
-            // Just move
-            _ => FsEvent::Move {
-                from: from.clone(),
-                to: to.clone(),
-            },
-        };
-
-        // Clean up the old path (it no longer exists at that location)
-        self.map.shift_remove(&from);
-
-        // Register the new event at the new location
-        self.update(to, event);
-    }
-
-    /// Update the registry with a new event for a given path, applying coalescing logic
-    /// to avoid redundant or conflicting events.
-    fn update(&mut self, path: AbsolutePath, new_event: FsEvent) {
-        // Often when a file is moved, the source is redundantly removed as well.
-        // Ignore such Remove events if the file has already been moved.
-        if let FsEvent::Remove(_) = &new_event
-            && !self.map.contains_key(&path)
-        {
-            let is_move_source = self
-                .map
-                .values()
-                .any(|e| matches!(e, FsEvent::Move { from, .. } if from == &path));
-
-            if is_move_source {
-                debug!(
-                    ?path,
-                    "FsEventRegistry: ignoring redundant Remove event for moved source"
-                );
-                return;
-            }
+    /// Hands over everything collected and starts the next period empty.
+    pub fn drain(&mut self) -> Changes {
+        let collected = std::mem::take(self);
+        if collected.overflowed {
+            return Changes {
+                everything: true,
+                ..Changes::default()
+            };
         }
-
-        match (self.map.get(&path), &new_event) {
-            //  Write -> Remove === Ignore
-            (Some(FsEvent::Write(_)), FsEvent::Remove(_)) => {
-                self.map.shift_remove(&path);
-            }
-
-            // Move -> Remove === Remove(Origin).
-            (Some(FsEvent::Move { .. }), FsEvent::Remove(_)) => {
-                self.map.insert(path, new_event);
-            }
-
-            // Remove -> Write === Write.
-            (Some(FsEvent::Remove(_)), FsEvent::Write(_)) => {
-                self.map.insert(path, new_event);
-            }
-
-            // Default: The new event overwrites the old state.
-            _ => {
-                self.map.insert(path, new_event);
-            }
+        Changes {
+            touched: collected.touched,
+            everything: false,
         }
-    }
-
-    /// Drain all registered events for processing
-    pub fn drain(&mut self) -> impl Iterator<Item = FsEvent> + '_ {
-        self.map.drain(..).map(|(_, event)| event)
-    }
-
-    /// Returns true if no events are pending flush
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 }
 
-impl Default for FsEventRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Listens for shutdown signals.
+/// Cancels `stop` on the first signal that asks this process to stop.
 ///
-/// when `interactive` is true, ignore SIGINT/SIGQUIT which should be handled by interactive process. Exits only on SIGTERM.
-pub async fn wait_for_signal(interactive: bool) {
-    // SIGTERM always triggers shutdown
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+/// With `interactive`, only SIGTERM does. SIGINT and SIGQUIT are left to the
+/// child, which shares the terminal and receives them from the kernel.
+///
+/// A signal reaches only who listens at that moment. This listens from now
+/// on, and the token stays cancelled, so whoever was busy finds out
+/// afterwards.
+pub fn cancel_on_signal(stop: CancellationToken, interactive: bool) {
+    let listen = |kind| signal(kind).expect("failed to install a signal handler");
+    let mut sigterm = listen(SignalKind::terminate());
+    let mut sigint = listen(SignalKind::interrupt());
+    let mut sigquit = listen(SignalKind::quit());
 
-    if interactive {
-        // Ignore TTY signals.
-        // The child process shares the TTY and receives these signals directly from the kernel.
-        // We must stay alive to manage the child's lifecycle unless explicitly terminated.
-        let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-        let mut sigquit = signal(SignalKind::quit()).expect("failed to install SIGQUIT handler");
-
+    tokio::spawn(async move {
         loop {
-            tokio::select! {
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM, shutting down...");
-                    return;
-                }
-                _ = sigint.recv() => {
-                    debug!("Received SIGINT. Ignored in interactive mode.");
-                }
-                _ = sigquit.recv() => {
-                    debug!("Received SIGQUIT. Ignored in interactive mode.");
-                }
+            let (name, for_child) = tokio::select! {
+                _ = sigterm.recv() => ("SIGTERM", false),
+                _ = sigint.recv() => ("SIGINT", interactive),
+                _ = sigquit.recv() => ("SIGQUIT", interactive),
+            };
+            if for_child {
+                debug!("Received {name}. Ignored in interactive mode.");
+                continue;
             }
+            info!("Received {name}, shutting down...");
+            stop.cancel();
+            return;
         }
-    } else {
-        // Service Mode: Any termination signal signals a shutdown
-        let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-        let mut sigquit = signal(SignalKind::quit()).expect("failed to install SIGQUIT handler");
+    });
+}
 
-        tokio::select! {
-            _ = sigterm.recv() => info!("Received SIGTERM, shutting down..."),
-            _ = sigint.recv() => info!("Received SIGINT, shutting down..."),
-            _ = sigquit.recv() => info!("Received SIGQUIT, shutting down..."),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(raw: &str) -> AbsolutePath {
+        AbsolutePath::new(raw)
+    }
+
+    fn changed(raw: &str) -> FsEvent {
+        FsEvent::Changed(path(raw))
+    }
+
+    fn touched(changes: &Changes) -> Vec<AbsolutePath> {
+        changes.touched().cloned().collect()
+    }
+
+    #[test]
+    fn a_path_stays_touched_whatever_happened_to_it_later() {
+        let changes = Changes::from_iter([changed("/a"), changed("/b"), changed("/a")]);
+        assert_eq!(touched(&changes), [path("/a"), path("/b")]);
+    }
+
+    #[test]
+    fn what_is_beneath_a_touched_path_is_not_looked_at_twice() {
+        let changes: Changes = ["/a", "/a-b", "/a/b", "/a/b/c", "/d/e", "/d/f/g"]
+            .into_iter()
+            .map(changed)
+            .collect();
+        let outermost: Vec<_> = changes.outermost().cloned().collect();
+        assert_eq!(outermost, ["/a", "/a-b", "/d/e", "/d/f/g"].map(path));
+    }
+
+    #[test]
+    fn lost_reports_leave_nothing_to_rely_on() {
+        let mut registry = FsEventRegistry::new();
+        for event in [changed("/a"), FsEvent::Overflow, changed("/b")] {
+            registry.register(event);
         }
+
+        let changes = registry.drain();
+
+        assert!(changes.everything());
+        assert!(changes.affects(|_| false));
+        assert!(registry.drain().is_empty());
     }
 }

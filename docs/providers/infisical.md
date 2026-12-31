@@ -36,10 +36,10 @@ locket inject --provider infisical \
   --infisical-default-environment dev \
   --infisical-default-project-id 6ca04a90-e171-41c2-b838-fa0d951822e3 \
   --out /run/secrets/locket \
-  --secret name={{infisical:///SECRET?env=prod&path=/path/to/folder}}
-  --secret /path/to/secrets.yaml \
+  --secret "name={{ infisical:///SECRET?env=prod&path=/path/to/folder }}" \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped 
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 ## Example Sidecar Configuration
@@ -64,6 +64,7 @@ services:
       - "--infisical-client-id=c74d3ea3-d189-43f0-96bb-649fa27bee30"
       - "--infisical-default-environment=prod"
       - "--infisical-default-project-id=6ca04a90-e171-41c2-b838-fa0d951822e3"
+      - "--secret=@/templates/"
 secrets:
   connect_token:
     file: /etc/tokens/infisical

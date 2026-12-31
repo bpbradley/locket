@@ -33,8 +33,10 @@ pub struct PluginArgs {
     /// Path to directory where runtime data is stored.
     ///
     /// This is where volumes are physically mounted on the host filesystem.
+    /// Each volume is a directory here under its own name, so the directory
+    /// should hold nothing else.
     #[arg(long, env = "LOCKET_PLUGIN_RUNTIME_DIR")]
-    #[locket(default = "/var/lib/locket")]
+    #[locket(default = "/var/lib/locket/mounts")]
     pub runtime_dir: Option<AbsolutePath>,
 
     #[command(flatten)]

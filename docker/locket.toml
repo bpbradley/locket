@@ -2,10 +2,6 @@
 mode = "watch"
 status-file = "/dev/shm/locket/ready"
 
-[[inject.map]]
-source = "/templates"
-dest = "/run/secrets/locket"
-
 [volume]
 socket = "/run/docker/plugins/locket.sock"
 state-dir = "/var/lib/locket/state"

@@ -1,5 +1,5 @@
 //! Defines the OpenBao / Vault secret reference type and its parsing logic.
-use super::{Extract, ReferenceSyntax, SecretReference};
+use super::{Extract, ReferenceUrl, SecretReference, UrlReference, UrlReferenceError, url_syntax};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -14,14 +14,10 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// Messages never quote the text that failed to parse. Whatever opens with
+/// the scheme is tried as a reference, and it can be a whole file.
 #[derive(Debug, Error)]
 pub enum BaoParseError {
-    #[error("reference must start with 'bao://'")]
-    InvalidScheme,
-
-    #[error("invalid URL structure: {0}")]
-    UrlParse(#[from] url::ParseError),
-
     #[error("missing mount name")]
     MissingMount,
 
@@ -37,11 +33,11 @@ pub enum BaoParseError {
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
-    #[error("invalid mount '{0}': cannot be empty or contain '/'")]
-    Mount(String),
+    #[error("invalid mount: cannot be empty or contain '/'")]
+    Mount,
 
-    #[error("invalid path '{0}': segments cannot be empty")]
-    Path(String),
+    #[error("invalid path: segments cannot be empty")]
+    Path,
 
     #[error("field cannot be empty")]
     Field,
@@ -66,7 +62,7 @@ impl TryFrom<String> for BaoMount {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.is_empty() || value.contains('/') {
-            return Err(ValidationError::Mount(value));
+            return Err(ValidationError::Mount);
         }
         Ok(Self(value))
     }
@@ -105,7 +101,7 @@ pub struct BaoPath(Vec<String>);
 impl BaoPath {
     pub fn new(segments: Vec<String>) -> Result<Self, ValidationError> {
         if segments.is_empty() || segments.iter().any(String::is_empty) {
-            return Err(ValidationError::Path(segments.join("/")));
+            return Err(ValidationError::Path);
         }
         Ok(Self(segments))
     }
@@ -181,15 +177,18 @@ pub struct BaoReference {
 }
 
 impl FromStr for BaoReference {
-    type Err = BaoParseError;
+    type Err = UrlReferenceError<BaoParseError>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if !s.starts_with("bao://") {
-            return Err(BaoParseError::InvalidScheme);
-        }
+        url_syntax::parse(s)
+    }
+}
 
-        let url = url::Url::parse(s)?;
+impl UrlReference for BaoReference {
+    const SCHEME: &'static str = "bao";
+    type Err = BaoParseError;
 
+    fn from_url(url: &ReferenceUrl<'_>) -> Result<Self, Self::Err> {
         let host = url.host_str().ok_or(BaoParseError::MissingMount)?;
         let mount = BaoMount::try_from(percent_decode_str(host).decode_utf8()?.into_owned())?;
 
@@ -220,18 +219,6 @@ impl FromStr for BaoReference {
 impl From<BaoReference> for SecretReference {
     fn from(r: BaoReference) -> Self {
         Self::Bao(r)
-    }
-}
-
-impl ReferenceSyntax for BaoReference {
-    fn try_parse(raw: &str) -> Option<Self> {
-        Self::from_str(raw)
-            .inspect_err(|e| {
-                if !matches!(e, BaoParseError::InvalidScheme) {
-                    tracing::warn!("Invalid OpenBao reference '{}': {}", raw, e);
-                }
-            })
-            .ok()
     }
 }
 
@@ -268,6 +255,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_parse_never_quotes_the_text() {
+        for text in ["bao://secret/marker", "bao://secret/marker//field"] {
+            let error = BaoReference::from_str(text).expect_err(text).to_string();
+            assert!(!error.to_lowercase().contains("marker"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_parse_bao_simple() {
         let raw = "bao://secret/app/password";
         let r = BaoReference::from_str(raw).unwrap();
@@ -289,7 +284,10 @@ mod tests {
     fn test_parse_bao_too_few_segments() {
         let raw = "bao://secret/password";
         let err = BaoReference::from_str(raw);
-        assert!(matches!(err, Err(BaoParseError::InvalidSegments(1))));
+        assert!(matches!(
+            err,
+            Err(UrlReferenceError::Parts(BaoParseError::InvalidSegments(1)))
+        ));
     }
 
     #[test]
@@ -305,7 +303,7 @@ mod tests {
     fn test_parse_bao_invalid_scheme() {
         let raw = "http://secret/app/password";
         let err = BaoReference::from_str(raw);
-        assert!(matches!(err, Err(BaoParseError::InvalidScheme)));
+        assert!(matches!(err, Err(UrlReferenceError::Scheme(_))));
     }
 
     #[test]
@@ -314,7 +312,9 @@ mod tests {
         let err = BaoReference::from_str(raw);
         assert!(matches!(
             err,
-            Err(BaoParseError::Validation(ValidationError::Path(_)))
+            Err(UrlReferenceError::Parts(BaoParseError::Validation(
+                ValidationError::Path
+            )))
         ));
     }
 
@@ -324,7 +324,9 @@ mod tests {
         let err = BaoReference::from_str(raw);
         assert!(matches!(
             err,
-            Err(BaoParseError::Validation(ValidationError::Field))
+            Err(UrlReferenceError::Parts(BaoParseError::Validation(
+                ValidationError::Field
+            )))
         ));
     }
 
@@ -332,7 +334,10 @@ mod tests {
     fn test_parse_bao_missing_mount() {
         let raw = "bao:///app/password";
         let err = BaoReference::from_str(raw);
-        assert!(matches!(err, Err(BaoParseError::MissingMount)));
+        assert!(matches!(
+            err,
+            Err(UrlReferenceError::Parts(BaoParseError::MissingMount))
+        ));
     }
 
     #[test]

@@ -1,6 +1,7 @@
-use locket::path::{AbsolutePath, CanonicalPath, PathMapping};
+use locket::binding::FileSecret;
+use locket::path::AbsolutePath;
 use locket::provider::{ProviderError, ReferenceParser, SecretReference, SecretsProvider};
-use locket::secrets::{Secret, SecretError, SecretFileManager, SecretManagerConfig};
+use locket::secrets::{SecretError, SecretFileManager, SecretManagerConfig};
 use secrecy::SecretString;
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,6 +26,18 @@ impl SecretsProvider for NoOpProvider {
     }
 }
 
+fn file_binding(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> FileSecret {
+    format!("{}=@{}", dst.as_ref().display(), src.as_ref().display())
+        .parse()
+        .expect("binding must parse")
+}
+
+fn dir_binding(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> FileSecret {
+    format!("{}/=@{}/", dst.as_ref().display(), src.as_ref().display())
+        .parse()
+        .expect("binding must parse")
+}
+
 #[test]
 fn collisions_structure_conflict() {
     let tmp = tempfile::tempdir().unwrap();
@@ -37,18 +50,18 @@ fn collisions_structure_conflict() {
     std::fs::create_dir_all(&src_a).unwrap();
     std::fs::create_dir_all(&src_b).unwrap();
 
-    // Maps to "/out/config" (File `config`)
+    // Materializes at "/out/config" (File `config`)
     let blocker_src = src_a.join("config");
     std::fs::write(&blocker_src, "I am a file").unwrap();
 
-    // Maps to "/out/config/nested" (Ambiguous directory `config`)
+    // Materializes at "/out/config/nested" (Ambiguous directory `config`)
     let blocked_src = src_b.join("nested");
     std::fs::write(&blocked_src, "I am inside a dir").unwrap();
 
     let config = SecretManagerConfig {
-        map: vec![
-            make_mapping(blocker_src.clone(), output.join("config")),
-            make_mapping(blocked_src.clone(), output.join("config/nested")),
+        secrets: vec![
+            file_binding(&blocker_src, output.join("config")),
+            file_binding(&blocked_src, output.join("config/nested")),
         ],
         ..Default::default()
     };
@@ -72,15 +85,13 @@ fn collisions_on_output_dst() {
     let file_src = src_dir.join("dup");
     std::fs::write(&file_src, "x").unwrap();
 
-    let mut values = HashMap::new();
-    values.insert("dup".to_string(), "y".to_string());
-
-    let args: Vec<Secret> = Secret::try_from_map(values.clone()).unwrap();
+    // An anonymous directory source maps into `out`, where the inline
+    // binding `dup` also materializes
+    let anonymous_dir: FileSecret = format!("@{}/", src_dir.display()).parse().unwrap();
 
     let config = SecretManagerConfig {
         out: AbsolutePath::new(&out_dir),
-        map: vec![make_mapping(&src_dir, &out_dir)],
-        secrets: args,
+        secrets: vec![anonymous_dir, "dup=y".parse().unwrap()],
         ..Default::default()
     };
 
@@ -100,7 +111,7 @@ fn validate_fails_loop_dst_inside_src() {
     std::fs::create_dir_all(&src).unwrap();
 
     let config = SecretManagerConfig {
-        map: vec![make_mapping(&src, &dst)],
+        secrets: vec![dir_binding(&src, &dst)],
         ..Default::default()
     };
 
@@ -120,7 +131,7 @@ fn validate_fails_destructive() {
     std::fs::create_dir_all(&src).unwrap();
 
     let config = SecretManagerConfig {
-        map: vec![make_mapping(&src, &dst)],
+        secrets: vec![dir_binding(&src, &dst)],
         ..Default::default()
     };
 
@@ -141,7 +152,7 @@ fn validate_fails_value_dir_loop() {
     let bad_value_dir = src.join("values");
 
     let config = SecretManagerConfig {
-        map: vec![make_mapping(&src, &dst)],
+        secrets: vec![dir_binding(&src, &dst)],
         out: AbsolutePath::new(&bad_value_dir),
         ..Default::default()
     };
@@ -163,18 +174,10 @@ fn validate_succeeds_valid_config() {
     std::fs::create_dir_all(&src).unwrap();
 
     let config = SecretManagerConfig {
-        map: vec![make_mapping(&src, &dst)],
+        secrets: vec![dir_binding(&src, &dst)],
         ..Default::default()
     };
     let manager = SecretFileManager::new(config, Arc::new(NoOpProvider));
 
     assert!(manager.is_ok());
-}
-
-fn make_mapping(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> PathMapping {
-    PathMapping::try_new(
-        CanonicalPath::try_new(src).expect("test source must exist"),
-        AbsolutePath::new(dst),
-    )
-    .expect("mapping creation failed")
 }

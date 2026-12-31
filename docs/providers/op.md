@@ -26,10 +26,10 @@ The [1password connect provider](./connect.md) remains available if you prefer a
 locket inject --provider op \
   --op-token file:/path/to/token \
   --out /run/secrets/locket \
-  --secret name={{op://Vault/Secret/Section/Item}} \
-  --secret /path/to/secrets.yaml \
+  --secret "name={{ op://Vault/Secret/Section/Item }}" \
+  --secret @/path/to/secrets.yaml \
   --secret auth_key=@key.pem \
-  --map ./tpl:/run/secrets/locket/mapped
+  --secret /run/secrets/locket/mapped/=@./tpl/
 ```
 
 # Example `locket inject` Configuration
@@ -53,6 +53,7 @@ services:
       - out-op:/run/secrets/locket
     command: # Or use environment variables
       - "--op-token=file:/run/secrets/op_token"
+      - "--secret=@/templates/"
 secrets:
   op_token:
     file: /etc/tokens/op

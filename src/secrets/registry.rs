@@ -1,606 +1,448 @@
-//! Secret file registry
+//! Tracks which source owns each output file.
 //!
-//! This module defines the `SecretFileRegistry`, which maintains
-//! a mapping of secret source files to their intended output destinations
-//! based on configured path mappings and `SecretFile` definitions.
-use crate::path::{AbsolutePath, CanonicalPath, PathMapping};
-use crate::secrets::{MemSize, SecretError, SecretSource, file::SecretFile};
-use std::collections::{BTreeMap, HashMap};
+//! The registry compares the configured routes, the source files found on
+//! disk and the outputs already written, and plans the writes and removals
+//! that bring the outputs up to date. It never touches the disk itself.
+
+use crate::path::{AbsolutePath, CanonicalPath, PhysicalPath};
+use crate::secrets::SecretError;
+use crate::secrets::route::{Claim, Input, Placement, RouteTable};
+use crate::source::Survey;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::path::PathBuf;
-use tracing::{debug, warn};
-use walkdir::WalkDir;
+use std::path::Path;
 
-#[derive(Debug, Clone)]
-enum RegistryKind {
-    /// File belongs to a directory mapping (can be rebased)
-    Mapped { mapping_idx: usize },
-    /// File was explicitly pinned via configuration (cannot be rebased)
-    Pinned,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Published {
+    Materialized,
+    Passthrough,
 }
 
-#[derive(Debug, Clone)]
-struct RegistryEntry {
-    file: SecretFile,
-    kind: RegistryKind,
+#[derive(Debug)]
+struct Owner {
+    placement: Placement,
+    /// The last confirmed write. Older than the source if a later write
+    /// failed.
+    published: Option<Published>,
+    /// Whether the next plan writes it. It stays due until its source is
+    /// published resolved.
+    due: bool,
 }
 
-/// Registry of secret files, tracking their source paths and intended destinations.
-///
-/// It supports operations to upsert files based on mappings,
-/// remove files or directories, resolve output paths,
-/// and optimistically rebase directories on move events.
-///
-/// The registry ensures that pinned files are respected
-/// and that mapping precedence is correctly handled to avoid collisions.
 #[derive(Debug, Default)]
-pub struct SecretFileRegistry {
-    mappings: Vec<PathMapping>,
-    pinned: HashMap<AbsolutePath, SecretFile>,
-    files: BTreeMap<AbsolutePath, RegistryEntry>,
-    max_file_size: MemSize,
+struct Output {
+    owner: Option<Owner>,
+    /// A file published by a claim that lost the place, still to be removed.
+    leftover: Option<Placement>,
 }
 
-impl SecretFileRegistry {
-    pub fn new(
-        mappings: Vec<PathMapping>,
-        secrets: Vec<SecretFile>,
-        max_file_size: MemSize,
-    ) -> Self {
-        let mut pinned = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Removal {
+    pub(super) placement: Placement,
+    /// The directory that stays when the removal leaves it empty.
+    pub(super) keep: AbsolutePath,
+}
 
-        for s in secrets {
-            if let SecretSource::File(p) = s.source() {
-                // TODO: SecretSource should ideally carry the logical AbsolutePath
-                // to support pinning symlinks correctly. For now, we use the
-                // canonical path as the key.
-                pinned.insert(AbsolutePath::from(p.clone()), s);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Materialization {
+    pub(super) placement: Placement,
+    /// Removals that have to succeed first, because their file is in the
+    /// way of this destination.
+    pub(super) after: Vec<PhysicalPath>,
+}
+
+/// What keeps a claim from its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Blocker {
+    Claim(Input),
+    /// A directory binding, by the directory it reads. Its destination has
+    /// to stay a directory even while nothing is beneath it.
+    Tree(CanonicalPath),
+}
+
+/// Where the blocker's destination lies, seen from the blocked claim's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relation {
+    Same,
+    /// The blocker's file is where the blocked claim needs a directory.
+    Above,
+    /// The blocker needs a directory where the blocked claim's file would be.
+    Below,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Conflict {
+    pub(super) blocked: Claim,
+    pub(super) dest: AbsolutePath,
+    pub(super) blocker: Blocker,
+    pub(super) relation: Relation,
+}
+
+impl From<Conflict> for SecretError {
+    fn from(conflict: Conflict) -> Self {
+        let blocked = conflict.blocked.input.to_string();
+        let blocker = match conflict.blocker {
+            Blocker::Claim(input) => input.to_string(),
+            Blocker::Tree(source) => source.display().to_string(),
+        };
+        match conflict.relation {
+            Relation::Same => Self::Collision {
+                first: blocker,
+                second: blocked,
+                dst: conflict.dest.into_inner(),
+            },
+            Relation::Above => Self::StructureConflict {
+                file: blocker,
+                directory: blocked,
+            },
+            Relation::Below => Self::StructureConflict {
+                file: blocked,
+                directory: blocker,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ChangeSet {
+    /// Carried out first.
+    pub(super) removals: Vec<Removal>,
+    /// Every destination that takes the same snapshot, by input.
+    pub(super) materializations: BTreeMap<Input, Vec<Materialization>>,
+    /// Claims that became blocked since the last plan.
+    pub(super) conflicts: Vec<Conflict>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Done {
+    Removed,
+    RemovalFailed,
+    Published(Published),
+    Failed,
+    /// Not attempted, because a removal it waits for failed.
+    Deferred,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub(super) placement: Placement,
+    pub(super) done: Done,
+}
+
+impl Removal {
+    pub(super) fn outcome(self, done: Done) -> Outcome {
+        Outcome {
+            placement: self.placement,
+            done,
+        }
+    }
+}
+
+impl Materialization {
+    pub(super) fn outcome(self, done: Done) -> Outcome {
+        Outcome {
+            placement: self.placement,
+            done,
+        }
+    }
+}
+
+/// Every placement asked for, by the place it would be written.
+type Claims = BTreeMap<PhysicalPath, Vec<Placement>>;
+
+#[derive(Debug)]
+pub(super) struct Registry {
+    routes: RouteTable,
+    observed: BTreeSet<CanonicalPath>,
+    outputs: BTreeMap<PhysicalPath, Output>,
+    /// The destination of every tree route, with the directory it reads.
+    directories: BTreeMap<PhysicalPath, CanonicalPath>,
+    /// The claims the last plan left unpublished.
+    blocked: BTreeSet<Claim>,
+}
+
+impl Registry {
+    pub(super) fn new(routes: RouteTable) -> Self {
+        let directories = routes
+            .directories()
+            .map(|(place, source)| (place.clone(), source.clone()))
+            .collect();
+        Self {
+            routes,
+            observed: BTreeSet::new(),
+            outputs: BTreeMap::new(),
+            directories,
+            blocked: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn routes(&self) -> &RouteTable {
+        &self.routes
+    }
+
+    /// Takes in what a look at the disk found. Sources the survey found
+    /// missing are forgotten, and every file it found is due to be written
+    /// again. What the survey could not see stays as it was.
+    pub(super) fn observe(&mut self, survey: &Survey) {
+        self.observed.retain(|known| !survey.rules_out(known));
+
+        for file in survey.files() {
+            let placements = self.routes.select(file);
+            if placements.is_empty() {
+                continue;
+            }
+            for placement in placements {
+                let owner = self
+                    .outputs
+                    .get_mut(placement.dest.place())
+                    .and_then(|output| output.owner.as_mut())
+                    .filter(|owner| owner.placement == placement);
+                if let Some(owner) = owner {
+                    owner.due = true;
+                }
+            }
+            self.observed.insert(file.clone());
+        }
+    }
+
+    pub(super) fn claimed(&self) -> impl Iterator<Item = PhysicalPath> {
+        self.claims().into_keys()
+    }
+
+    /// The claims that could not publish if a plan were made now.
+    pub(super) fn conflicts(&self) -> Vec<Conflict> {
+        self.judge(&self.claims()).1
+    }
+
+    /// Whether a write or a removal is still to be made. The next plan asks
+    /// for all of them again.
+    pub(super) fn unfinished(&self) -> bool {
+        self.outputs.values().any(|output| {
+            output.leftover.is_some() || output.owner.as_ref().is_some_and(|owner| owner.due)
+        })
+    }
+
+    /// Marks every owned destination to be written again.
+    pub(super) fn renew(&mut self) {
+        self.outputs
+            .values_mut()
+            .filter_map(|output| output.owner.as_mut())
+            .for_each(|owner| owner.due = true);
+    }
+
+    /// Settles who owns what and returns the operations that follow.
+    pub(super) fn plan(&mut self) -> ChangeSet {
+        let claims = self.claims();
+        self.revoke(&claims);
+
+        let (granted, conflicts) = self.judge(&claims);
+        for placement in granted {
+            let output = self.outputs.entry(placement.dest.place().clone());
+            output.or_default().owner = Some(Owner {
+                placement,
+                published: None,
+                due: true,
+            });
+        }
+        self.outputs
+            .retain(|_, output| output.owner.is_some() || output.leftover.is_some());
+
+        let blocked: BTreeSet<Claim> = conflicts
+            .iter()
+            .map(|conflict| conflict.blocked.clone())
+            .collect();
+        let conflicts = conflicts
+            .into_iter()
+            .filter(|conflict| !self.blocked.contains(&conflict.blocked))
+            .collect();
+        self.blocked = blocked;
+
+        ChangeSet {
+            removals: self.removals(),
+            materializations: self.materializations(),
+            conflicts,
+        }
+    }
+
+    /// An outcome for a claim that no longer holds its place changes nothing.
+    pub(super) fn record(&mut self, outcome: &Outcome) {
+        let Placement { claim, dest } = &outcome.placement;
+        let Some(output) = self.outputs.get_mut(dest.place()) else {
+            return;
+        };
+        let owner = output
+            .owner
+            .as_mut()
+            .filter(|owner| owner.placement.claim == *claim);
+
+        match (outcome.done, owner) {
+            (Done::Published(how), Some(owner)) => {
+                owner.published = Some(how);
+                owner.due = how == Published::Passthrough;
+                // The write replaced whatever was there.
+                output.leftover = None;
+            }
+            (Done::Removed, _) => {
+                output.leftover.take_if(|leftover| leftover.claim == *claim);
+                if output.owner.is_none() && output.leftover.is_none() {
+                    self.outputs.remove(dest.place());
+                }
+            }
+            (Done::Published(_), None)
+            | (Done::Failed | Done::RemovalFailed | Done::Deferred, _) => {}
+        }
+    }
+
+    fn claims(&self) -> Claims {
+        let observed = self
+            .observed
+            .iter()
+            .flat_map(|source| self.routes.select(source));
+
+        let mut claims = Claims::new();
+        for placement in self.routes.standing().chain(observed) {
+            claims
+                .entry(placement.dest.place().clone())
+                .or_default()
+                .push(placement);
+        }
+        claims
+    }
+
+    /// Takes the place away from every owner that no longer claims it.
+    /// What such an owner published becomes a leftover.
+    fn revoke(&mut self, claims: &Claims) {
+        for (place, output) in &mut self.outputs {
+            let claimed = |placement: &Placement| {
+                claims
+                    .get(place)
+                    .is_some_and(|asked| asked.contains(placement))
+            };
+            if let Some(owner) = output.owner.take_if(|owner| !claimed(&owner.placement))
+                && owner.published.is_some()
+            {
+                output.leftover = Some(owner.placement);
             }
         }
-        let mut registry = Self {
-            mappings,
-            pinned,
-            files: BTreeMap::new(),
-            max_file_size,
+    }
+
+    /// Decides which claims without a place get one. A claim gets its
+    /// place only when nothing else wants that place or any path through
+    /// or beneath it. Owners are not judged again: they stay.
+    fn judge(&self, claims: &Claims) -> (Vec<Placement>, Vec<Conflict>) {
+        let mut granted = Vec::new();
+        let mut conflicts = Vec::new();
+
+        for (place, asked) in claims {
+            let owner = self.owner(place.as_path());
+            for placement in asked.iter().filter(|asked| owner != Some(*asked)) {
+                match self.blocker(claims, placement) {
+                    Some((blocker, relation)) => conflicts.push(Conflict {
+                        blocked: placement.claim.clone(),
+                        dest: placement.dest.path(),
+                        blocker,
+                        relation,
+                    }),
+                    None => granted.push(placement.clone()),
+                }
+            }
+        }
+        (granted, conflicts)
+    }
+
+    fn owner(&self, place: &Path) -> Option<&Placement> {
+        self.outputs
+            .get(place)
+            .and_then(|output| output.owner.as_ref())
+            .map(|owner| &owner.placement)
+    }
+
+    fn blocker(&self, claims: &Claims, placement: &Placement) -> Option<(Blocker, Relation)> {
+        let place = placement.dest.place();
+        let claimant = |other: &Placement| Blocker::Claim(other.claim.input.clone());
+        // Whoever is at a place: the owner, or failing that any claim other
+        // than the one being judged.
+        let occupant = |at: &Path| {
+            let other = || {
+                claims
+                    .get(at)
+                    .and_then(|asked| asked.iter().find(|other| *other != placement))
+            };
+            self.owner(at).or_else(other).map(claimant)
         };
 
-        registry.scan();
-
-        registry
-    }
-
-    fn scan(&mut self) {
-        let roots: Vec<PathBuf> = self
-            .mappings
-            .iter()
-            .map(|m| m.src().to_path_buf())
-            .collect();
-
-        for src in roots {
-            for entry in WalkDir::new(&src)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-            {
-                if let Err(e) = self.upsert(entry.path().into()) {
-                    warn!("Failed to scan mapped file {:?}: {}", entry.path(), e);
-                }
-            }
+        if let Some(blocker) = occupant(place.as_path()) {
+            return Some((blocker, Relation::Same));
+        }
+        if let Some(blocker) = place.as_path().ancestors().skip(1).find_map(occupant) {
+            return Some((blocker, Relation::Above));
         }
 
-        let pinned: Vec<AbsolutePath> = self.pinned.keys().cloned().collect();
-        for path in pinned {
-            if path.exists()
-                && let Err(e) = self.upsert(path.clone())
-            {
-                warn!("Failed to scan pinned file {:?}: {}", path, e);
-            }
-        }
-    }
-
-    /// Helper to find the best (longest prefix) mapping for a given path.
-    fn find_mapping(&self, path: &AbsolutePath) -> Option<(usize, &PathMapping)> {
-        self.mappings
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| path.starts_with(m.src()))
-            .max_by_key(|(_, m)| m.src().as_os_str().len())
-    }
-
-    pub fn resolve(&self, src: AbsolutePath) -> Option<AbsolutePath> {
-        let (_, mapping) = self.find_mapping(&src)?;
-        let rel = src.strip_prefix(mapping.src()).ok()?;
-        Some(mapping.dst().join(rel))
-    }
-
-    pub fn upsert(&mut self, src: AbsolutePath) -> Result<Option<SecretFile>, SecretError> {
-        // Check Pinned Config first
-        // If the file matches a pinned configuration, enforce that config.
-        if let Some((key, pinned)) = self.pinned.get_key_value(&src) {
-            let entry = RegistryEntry {
-                file: pinned.clone(),
-                kind: RegistryKind::Pinned,
-            };
-            self.files.insert(key.clone(), entry);
-            debug!("Tracked pinned file: {:?}", src);
-            return Ok(Some(pinned.clone()));
-        }
-
-        // Check existing
-        if let Some(entry) = self.files.get(&src) {
-            return Ok(Some(entry.file.clone()));
-        }
-
-        if let Some((idx, mapping)) = self.find_mapping(&src) {
-            let rel = src
-                .strip_prefix(mapping.src())
-                .map_err(|_| SecretError::Parse("path strip failed".into()))?;
-            let dest = mapping.dst().join(rel);
-
-            let src_canon = match src.canonicalize() {
-                Ok(p) => p,
-                Err(SecretError::SourceMissing(_)) => {
-                    debug!("File Missing: {:?}. Ignoring.", src);
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            };
-
-            let file = SecretFile::from_file(src_canon.clone(), dest, self.max_file_size)?;
-
-            let entry = RegistryEntry {
-                file: file.clone(),
-                kind: RegistryKind::Mapped { mapping_idx: idx },
-            };
-            self.files.insert(src.clone(), entry);
-            debug!("Tracked mapped file: {:?}", src);
-            return Ok(Some(file));
-        }
-
-        Ok(None)
-    }
-
-    /// Remove struct entry for this src and return the SecretFile if there was one.
-    pub fn remove(&mut self, src: &AbsolutePath) -> Vec<SecretFile> {
-        let removed_keys: Vec<AbsolutePath> = self
-            .files
-            .range::<AbsolutePath, _>((Bound::Included(src), Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(src))
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let mut results = Vec::with_capacity(removed_keys.len());
-        for key in removed_keys {
-            if let Some(entry) = self.files.remove(&key) {
-                debug!("Removed secret file: {:?}", key);
-                results.push(entry.file);
-            }
-        }
-        results
-    }
-
-    /// Optimistically attempts to reflect a directory move by renaming the output directory.
-    /// Returns Some((old_output, new_output)) if the move is safe and valid.
-    /// Returns None if the move involves pinned files, crosses mappings, or implies state drift.
-    pub fn try_rebase(
-        &mut self,
-        from: &AbsolutePath,
-        to: &AbsolutePath,
-    ) -> Option<(AbsolutePath, AbsolutePath)> {
-        // Identify all affected files in the registry
-        let keys: Vec<AbsolutePath> = self
-            .files
-            .range::<AbsolutePath, _>((Bound::Included(from), Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(from))
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        if keys.is_empty() {
-            return None;
-        }
-
-        // Establish an anchor
-        // All moved files must belong to the same mapping for a directory rename to work.
-        let first_entry = self.files.get(&keys[0])?;
-        let reference_idx = match first_entry.kind {
-            RegistryKind::Mapped { mapping_idx } => mapping_idx,
-            RegistryKind::Pinned => return None, // Pinned files cannot be rebased via directory moves
+        let filled = || {
+            self.directories
+                .get(place.as_path())
+                .or_else(|| beneath(&self.directories, place))
+                .map(|source| Blocker::Tree(source.clone()))
         };
-
-        let mapping = &self.mappings[reference_idx];
-
-        // Calculate roots to pivot
-        // Determine the relative movement within the mapping to project the output paths.
-        let rel_from = from.strip_prefix(mapping.src()).ok()?;
-        // Use CanonicalPath to verify existence of the old root anchor on disk
-        let old_root_dst: CanonicalPath = mapping.dst().join(rel_from).canonicalize().ok()?;
-
-        let rel_to = to.strip_prefix(mapping.src()).ok()?;
-        // Use AbsolutePath to normalize the new root anchor (it may not exist yet)
-        let new_root_dst: AbsolutePath = mapping.dst().join(rel_to);
-
-        // Verification pass
-        // Ensure every file is eligible and consistent before mutating state.
-        let mut updates = Vec::with_capacity(keys.len());
-
-        for k in &keys {
-            let entry = self.files.get(k)?;
-
-            // Mixed mappings prevent atomic rebase
-            match entry.kind {
-                RegistryKind::Mapped { mapping_idx } if mapping_idx == reference_idx => {}
-                _ => return None,
-            }
-
-            let rel = k.strip_prefix(from).ok()?;
-
-            // Check for drift
-            // i.e. the file's current destination doesn't match calculation
-            if entry.file.dest() != &old_root_dst.join(rel) {
-                return None;
-            }
-
-            // Calculate new state
-            let new_k = to.join(rel);
-            let new_d = new_root_dst.join(rel);
-
-            updates.push((k.clone(), new_k, new_d));
-        }
-
-        // Commit updates
-        // Update the registry state to reflect the move.
-        for (old_k, new_k, new_d) in updates {
-            if let Some(mut entry) = self.files.remove(&old_k) {
-                // Re-create SecretFile to ensure internal consistency (validating new paths)
-                let src_canon = match new_k.canonicalize() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(
-                            "Failed to rebase file {:?} -> {:?}: source missing/invalid: {}",
-                            old_k, new_k, e
-                        );
-                        continue;
-                    }
-                };
-
-                match SecretFile::from_file(src_canon, new_d, self.max_file_size) {
-                    Ok(new_file) => {
-                        entry.file = new_file;
-                        self.files.insert(new_k, entry);
-                    }
-                    Err(e) => {
-                        warn!("Failed to rebase file entry {:?}: {}", new_k, e);
-                        // continue even on error to attempt to reach a consistent state,
-                        // rather than aborting halfway through a commit.
-                    }
-                }
-            }
-        }
-
-        Some((old_root_dst.into(), new_root_dst))
+        let claimed = || {
+            beneath(claims, place)
+                .and_then(|asked| asked.first())
+                .map(claimant)
+        };
+        claimed()
+            .or_else(filled)
+            .map(|blocker| (blocker, Relation::Below))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &SecretFile> {
-        self.files.values().map(|e| &e.file)
+    fn removals(&self) -> Vec<Removal> {
+        self.outputs
+            .values()
+            .filter_map(|output| output.leftover.as_ref())
+            .map(|leftover| Removal {
+                placement: leftover.clone(),
+                keep: self.routes.keep(&leftover.dest),
+            })
+            .collect()
     }
+
+    fn materializations(&self) -> BTreeMap<Input, Vec<Materialization>> {
+        let leftovers: Vec<&PhysicalPath> = self
+            .outputs
+            .iter()
+            .filter(|(_, output)| output.leftover.is_some())
+            .map(|(place, _)| place)
+            .collect();
+
+        let mut by_input: BTreeMap<Input, Vec<Materialization>> = BTreeMap::new();
+        for (place, output) in &self.outputs {
+            let Some(owner) = output.owner.as_ref().filter(|owner| owner.due) else {
+                continue;
+            };
+            let after = leftovers
+                .iter()
+                .filter(|leftover| leftover.contains(place) || place.contains(leftover))
+                .map(|leftover| (*leftover).clone())
+                .collect();
+            by_input
+                .entry(owner.placement.claim.input.clone())
+                .or_default()
+                .push(Materialization {
+                    placement: owner.placement.clone(),
+                    after,
+                });
+        }
+        by_input
+    }
+}
+
+/// The first entry strictly beneath `place`. Paths order by component, so
+/// everything beneath a path follows it directly.
+fn beneath<'a, V>(map: &'a BTreeMap<PhysicalPath, V>, place: &PhysicalPath) -> Option<&'a V> {
+    map.range::<Path, _>((Bound::Excluded(place.as_path()), Bound::Unbounded))
+        .next()
+        .filter(|(next, _)| place.contains(next))
+        .map(|(_, value)| value)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use tempfile::tempdir;
-
-    fn make_mapping(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> PathMapping {
-        PathMapping::try_new(
-            CanonicalPath::try_new(src).expect("test source must exist"),
-            AbsolutePath::new(dst),
-        )
-        .expect("mapping creation failed")
-    }
-
-    #[test]
-    fn test_mapping_priority() {
-        // Setup FS
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let src_root = root.join("templates");
-        let src_secure = src_root.join("secure");
-        let src_nested = src_secure.join("nested");
-
-        fs::create_dir_all(&src_nested).unwrap();
-
-        // Create files on disk so canonicalization succeeds
-        let f_common = AbsolutePath::new(src_root.join("common.yaml"));
-        let f_db = AbsolutePath::new(src_secure.join("db.yaml"));
-        let f_key = AbsolutePath::new(src_nested.join("key"));
-
-        fs::write(&f_common, "data").unwrap();
-        fs::write(&f_db, "data").unwrap();
-        fs::write(&f_key, "data").unwrap();
-
-        // Setup Logic
-        let mut fs = SecretFileRegistry {
-            mappings: vec![
-                make_mapping(&src_root, "/secrets/general"),
-                make_mapping(&src_secure, "/secrets/specific"),
-            ],
-            ..Default::default()
-        };
-
-        // General file
-        let general = fs
-            .upsert(f_common.clone())
-            .expect("io error")
-            .expect("should be tracked");
-        assert_eq!(
-            general.dest().to_path_buf(),
-            PathBuf::from("/secrets/general/common.yaml")
-        );
-
-        // Specific file
-        let specific = fs
-            .upsert(f_db.clone())
-            .expect("io error")
-            .expect("should be tracked");
-        assert_eq!(
-            specific.dest().to_path_buf(),
-            PathBuf::from("/secrets/specific/db.yaml")
-        );
-
-        // Specific nested
-        let specific_nested = fs
-            .upsert(f_key.clone())
-            .expect("io error")
-            .expect("should be tracked");
-        assert_eq!(
-            specific_nested.dest().to_path_buf(),
-            PathBuf::from("/secrets/specific/nested/key")
-        );
-    }
-
-    #[test]
-    fn test_prefix_collision() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let src_root = root.join("app");
-
-        let dir_a = AbsolutePath::new(src_root.join("DIRA"));
-        let dir_aa = src_root.join("DIRAA");
-
-        fs::create_dir_all(&dir_a).unwrap();
-        fs::create_dir_all(&dir_aa).unwrap();
-
-        let f_a = AbsolutePath::new(dir_a.join("file.txt"));
-        let f_aa = AbsolutePath::new(dir_aa.join("file.txt"));
-
-        fs::write(&f_a, "").unwrap();
-        fs::write(&f_aa, "").unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src_root, "/out"));
-
-        fs.upsert(f_a.clone()).unwrap();
-        fs.upsert(f_aa.clone()).unwrap();
-
-        assert_eq!(fs.files.len(), 2);
-
-        // Remove DIRA. Should not remove DIRAA.
-        let removed = fs.remove(&dir_a);
-
-        assert_eq!(removed.len(), 1);
-
-        // Check that the removed file is indeed f_a
-        // We check the source because SecretFile stores canonical paths
-        if let crate::secrets::SecretSource::File(p) = removed[0].source() {
-            assert_eq!(p, &f_a.canonicalize().unwrap());
-        }
-
-        // Verify DIRAA is still there
-        assert!(fs.files.contains_key(&f_aa));
-    }
-
-    #[test]
-    fn test_recursive_removal() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let src = root.join("root");
-
-        let sub = AbsolutePath::new(src.join("sub"));
-        let nested = sub.join("nested");
-        fs::create_dir_all(&nested).unwrap();
-
-        let f_a = AbsolutePath::new(src.join("a.txt"));
-        let f_b = AbsolutePath::new(sub.join("b.txt"));
-        let f_c = AbsolutePath::new(nested.join("c.txt"));
-        let f_z = AbsolutePath::new(src.join("z.txt"));
-
-        for p in [&f_a, &f_b, &f_c, &f_z] {
-            fs::write(p, "").unwrap();
-        }
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src, "/out"));
-
-        fs.upsert(f_a.clone()).unwrap();
-        fs.upsert(f_b.clone()).unwrap();
-        fs.upsert(f_c.clone()).unwrap();
-        fs.upsert(f_z.clone()).unwrap();
-
-        assert_eq!(fs.files.len(), 4);
-
-        let removed = fs.remove(&sub);
-
-        assert_eq!(removed.len(), 2);
-
-        // Verify state
-        assert!(fs.files.contains_key(&f_a));
-        assert!(fs.files.contains_key(&f_z));
-        assert!(!fs.files.contains_key(&f_b));
-        assert!(!fs.files.contains_key(&f_c));
-    }
-
-    #[test]
-    fn test_ignore_unmapped() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let src = root.join("templates");
-        fs::create_dir_all(&src).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src, "/secrets"));
-
-        // File totally outside
-        let outside = AbsolutePath::new(root.join("passwd"));
-        fs::write(&outside, "").unwrap();
-
-        let res = fs.upsert(outside).unwrap();
-        assert!(res.is_none());
-
-        // Unmapped prefix
-        let backup = root.join("templates_backup");
-        fs::create_dir_all(&backup).unwrap();
-        let backup_file = AbsolutePath::new(backup.join("file"));
-        fs::write(&backup_file, "").unwrap();
-
-        let res = fs.upsert(backup_file).unwrap();
-        assert!(res.is_none());
-    }
-
-    #[test]
-    fn test_resolve_logic() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let src = root.join("t");
-        fs::create_dir_all(&src).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src, "/s"));
-
-        let input = AbsolutePath::new(src.join("subdir/file"));
-        // We don't need to create the file to test resolve() because resolve()
-        // purely calculates the destination path string.
-        let dst = fs.resolve(input).unwrap();
-
-        assert_eq!(dst, PathBuf::from("/s/subdir/file"));
-    }
-
-    #[test]
-    fn test_rebase_dir_intra_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let data = root.join("data");
-        let output = root.join("output");
-
-        let old_sub = AbsolutePath::new(data.join("old_sub"));
-        let new_sub = AbsolutePath::new(data.join("new_sub"));
-
-        fs::create_dir_all(&old_sub).unwrap();
-        fs::create_dir_all(&new_sub).unwrap();
-        fs::create_dir_all(output.join("old_sub")).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&data, &output));
-
-        let p_old = AbsolutePath::new(old_sub.join("file.txt"));
-        fs::write(&p_old, "content").unwrap();
-        fs.upsert(p_old.clone()).unwrap();
-
-        // try_rebase enforces existence on the NEW path.
-        // So the file must exist at the new location for rebase to track it.
-        let p_new = AbsolutePath::new(new_sub.join("file.txt"));
-        fs::write(&p_new, "content").unwrap();
-
-        // Action: Move "old_sub" -> "new_sub"
-        let res = fs.try_rebase(&old_sub, &new_sub);
-
-        assert!(res.is_some());
-        let (old_dst, new_dst) = res.unwrap();
-
-        assert_eq!(old_dst, output.join("old_sub"));
-        assert_eq!(new_dst, output.join("new_sub"));
-
-        // Verify internal state
-        assert!(!fs.files.contains_key(&p_old));
-
-        let new_entry = fs.files.get(&p_new).expect("new file should be tracked");
-        assert_eq!(
-            new_entry.file.dest().to_path_buf(),
-            output.join("new_sub/file.txt")
-        );
-    }
-
-    #[test]
-    fn test_rebase_dir_inter_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let src_a = root.join("src_a");
-        let src_b = root.join("src_b");
-        let out_a = root.join("out_a");
-        let out_b = root.join("out_b");
-
-        let folder_a = AbsolutePath::new(src_a.join("folder"));
-        let folder_b = AbsolutePath::new(src_b.join("moved_folder"));
-
-        fs::create_dir_all(&folder_a).unwrap();
-        fs::create_dir_all(&folder_b).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&src_a, &out_a));
-        fs.mappings.push(make_mapping(&src_b, &out_b));
-
-        let f_old = AbsolutePath::new(folder_a.join("config.yaml"));
-        fs::write(&f_old, "").unwrap();
-        fs.upsert(f_old.clone()).unwrap();
-
-        // Simulate move
-        let f_new = AbsolutePath::new(folder_b.join("config.yaml"));
-        fs::write(&f_new, "").unwrap();
-
-        let res = fs.try_rebase(&folder_a, &folder_b);
-        assert!(res.is_none());
-        assert!(fs.files.contains_key(&f_old));
-        assert!(!fs.files.contains_key(&f_new));
-    }
-
-    #[test]
-    fn test_rebase_dir_nested_mapping() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-
-        let tpl = AbsolutePath::new(root.join("templates"));
-        let tpl_secure = AbsolutePath::new(tpl.join("secure"));
-        let tpl_new = AbsolutePath::new(root.join("templates_new"));
-
-        fs::create_dir_all(&tpl_secure).unwrap();
-        fs::create_dir_all(&tpl_new).unwrap();
-
-        let mut fs = SecretFileRegistry::default();
-        fs.mappings.push(make_mapping(&tpl, "/secrets"));
-        fs.mappings.push(make_mapping(&tpl_secure, "/vault"));
-
-        let f1 = AbsolutePath::new(tpl.join("common.yaml"));
-        let f2 = AbsolutePath::new(tpl_secure.join("db_pass"));
-
-        fs::write(&f1, "").unwrap();
-        fs::write(&f2, "").unwrap();
-
-        fs.upsert(f1.clone()).unwrap();
-        fs.upsert(f2.clone()).unwrap();
-
-        // Move "/templates" -> "/templates_new"
-        // Should fail because f2 maps to /vault, which cannot be linearly rebased
-        // to a new location relative to /secrets just by changing the parent dir.
-        let res = fs.try_rebase(&tpl, &tpl_new);
-
-        assert!(res.is_none());
-
-        // State remains untouched
-        assert!(fs.files.contains_key(&f1));
-        assert!(fs.files.contains_key(&f2));
-    }
-}
+mod tests;

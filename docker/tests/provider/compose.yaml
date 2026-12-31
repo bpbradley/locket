@@ -9,7 +9,7 @@ services:
                 raw: false # these will be prefixed with `LOCKET-OP`
                 connect-token: file:/etc/tokens/connect
                 connect-host: $OP_CONNECT_HOST
-                env_file: locket.env
+                env-file: locket.env
                 env:
                     - TEXT="OVERRIDE! {{op://Mordin/SecretPassword/Test Section/text}}"
                     - "@override.env"

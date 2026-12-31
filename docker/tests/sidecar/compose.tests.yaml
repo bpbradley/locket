@@ -19,8 +19,8 @@ services:
             - "--provider=op-connect"
             - "--log-level=debug"
             - "--connect-token=file:/run/secrets/connect_token"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
             - "--secret=my_secret=op://Mordin/TestKey/private key?ssh-format=openssh"
             - "--secret=my_other_secret={{ op://Mordin/TestKey/private key?ssh-format=openssh }}"
             - "--inject-failure-policy=error"
@@ -42,8 +42,8 @@ services:
         command:
             - "--log-level=debug"
             - "--connect-token=file:/run/secrets/connect_token"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
             - "--secret=my_secret=op://Mordin/TestKey/private key?ssh-format=openssh"
             - "--secret=my_other_secret={{ op://Mordin/TestKey/private key?ssh-format=openssh }}"
             - "--inject-failure-policy=error"
@@ -63,8 +63,8 @@ services:
         command:
             - "--log-level=debug"
             - "--op-token=file:/run/secrets/op_token"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
             - "--secret=my_secret=op://Mordin/TestKey/private key?ssh-format=openssh"
             - "--secret=my_other_secret={{ op://Mordin/TestKey/private key?ssh-format=openssh }}"
             - "--inject-failure-policy=error"
@@ -84,8 +84,8 @@ services:
         command:
             - "--log-level=debug"
             - "--bws-token=file:/run/secrets/bws_token"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
             - "--secret=my_secret=3832b656-a93b-45ad-bdfa-b267016802c3"
             - "--secret=my_other_secret={{ 3832b656-a93b-45ad-bdfa-b267016802c3 }}"
             - "--inject-failure-policy=error"
@@ -108,10 +108,10 @@ services:
             - "--infisical-client-id=db63bd8b-4972-4c1e-b047-8ef3482b5666"
             - "--infisical-default-project-id=0667e4a5-2168-4a63-8800-31475718ae85"
             - "--infisical-default-environment=dev"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
-            - "--secret=my_secret=3832b656-a93b-45ad-bdfa-b267016802c3"
-            - "--secret=my_other_secret={{ 3832b656-a93b-45ad-bdfa-b267016802c3 }}"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
+            - "--secret=my_secret=infisical:///SSHKEY"
+            - "--secret=my_other_secret={{ infisical:///SSHKEY }}"
             - "--inject-failure-policy=error"
     locket-bao:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:bao
@@ -132,10 +132,39 @@ services:
             - "--log-level=debug"
             - "--bao-role-id=locket"
             - "--bao-secret-id=file:/run/secrets/bao_secret_id"
-            - "--map=/templates/config:/run/secrets/locket/config"
-            - "--map=/templates/secret.txt:/run/secrets/locket/secret.txt"
+            - "--secret=/run/secrets/locket/config/=@/templates/config/"
+            - "--secret=/run/secrets/locket/secret.txt=@/templates/secret.txt"
             - "--secret=my_secret=bao://secret/app/config/password"
             - "--secret=my_other_secret={{ bao://secret/app/config/password }}"
+            - "--inject-failure-policy=error"
+    locket-fanout:
+        image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:connect
+        user: "1000:1000"
+        security_opt:
+            - no-new-privileges:true
+        cap_drop:
+            - ALL
+        container_name: locket-fanout
+        secrets:
+            - connect_token
+        volumes:
+            - ./secrets/op:/templates:ro
+            - out-fanout:/run/secrets/locket
+            - out-fanout-db:/run/secrets/locket/db
+            - out-fanout-app:/run/secrets/locket/app
+        environment:
+            OP_CONNECT_HOST: $CONNECT_HOST
+            # Per-service isolation: one template file feeds db_pass in both
+            # volumes, and only the app volume gets app_secret.
+            # Newline-separated env form; |- strips the trailing newline.
+            LOCKET_SECRETS: |-
+                db/db_pass=@/templates/secret.txt
+                app/db_pass=@/templates/secret.txt
+                app/app_secret={{ op://Mordin/TestKey/private key?ssh-format=openssh }}
+        command:
+            - "--provider=op-connect"
+            - "--log-level=debug"
+            - "--connect-token=file:/run/secrets/connect_token"
             - "--inject-failure-policy=error"
     observer:
         image: alpine:latest
@@ -153,6 +182,8 @@ services:
                 condition: service_healthy
             locket-bao:
                 condition: service_healthy
+            locket-fanout:
+                condition: service_healthy
         volumes:
             - ./verify.sh:/verify.sh:ro
             - out-connect:/out/1password-connect:ro
@@ -161,6 +192,9 @@ services:
             - out-aio:/out/aio:ro
             - out-infisical:/out/infisical:ro
             - out-bao:/out/openbao:ro
+            - out-fanout-db:/out/fanout-db:ro
+            - out-fanout-app:/out/fanout-app:ro
+            - out-fanout:/out/fanout-parent:ro
         command: ["/bin/sh", "/verify.sh"]
 
 secrets:
@@ -227,6 +261,36 @@ volumes:
                 },
         }
     out-bao:
+        {
+            driver: local,
+            driver_opts:
+                {
+                    type: tmpfs,
+                    device: tmpfs,
+                    o: "uid=1000,gid=1000,mode=0700",
+                },
+        }
+    out-fanout:
+        {
+            driver: local,
+            driver_opts:
+                {
+                    type: tmpfs,
+                    device: tmpfs,
+                    o: "uid=1000,gid=1000,mode=0700",
+                },
+        }
+    out-fanout-db:
+        {
+            driver: local,
+            driver_opts:
+                {
+                    type: tmpfs,
+                    device: tmpfs,
+                    o: "uid=1000,gid=1000,mode=0700",
+                },
+        }
+    out-fanout-app:
         {
             driver: local,
             driver_opts:

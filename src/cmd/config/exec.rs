@@ -1,7 +1,9 @@
+use crate::binding::{EnvSecret, parse_env_file};
+use crate::config::list::{self, RecordParser, Records};
 use crate::logging::{Logger, LoggerArgs};
 use crate::process::{ProcessTimeout, ShellCommand};
 use crate::provider::{Provider, ProviderArgs};
-use crate::secrets::{Secret, SecretManagerArgs, SecretManagerConfig};
+use crate::secrets::{SecretManagerArgs, SecretManagerConfig};
 use crate::watch::DebounceDuration;
 use clap::Args;
 use locket_derive::LayeredConfig;
@@ -12,13 +14,72 @@ pub struct ExecConfig {
     pub cmd: ShellCommand,
     pub watch: bool,
     pub interactive: Option<bool>,
-    pub env_files: Vec<Secret>,
-    pub env_overrides: Vec<Secret>,
+    pub env: Vec<EnvSecret>,
     pub manager: SecretManagerConfig,
     pub provider: Provider,
     pub timeout: ProcessTimeout,
     pub debounce: DebounceDuration,
     pub logger: Logger,
+}
+
+/// Env files apply before env overrides, wherever each was given.
+#[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
+#[serde(rename_all = "kebab-case")]
+pub struct ExecEnv {
+    /// Files containing environment variables which may contain secret references
+    #[arg(
+        long = "env-files",
+        env = "LOCKET_ENV_FILE",
+        value_name = "/path/to/.env",
+        alias = "env-file",
+        hide_env_values = true,
+        help_heading = None,
+        value_parser = RecordParser::new(parse_env_file),
+        action = clap::ArgAction::Append,
+    )]
+    #[serde(
+        alias = "env-file",
+        default,
+        serialize_with = "list::flat",
+        deserialize_with = "list::env_files"
+    )]
+    env_files: Vec<Records<EnvSecret>>,
+
+    /// Environment variable overrides which may contain secret references
+    #[arg(
+        long = "env-overrides",
+        alias = "env",
+        short = 'e',
+        env = "LOCKET_ENV",
+        value_name = "KEY=VAL, KEY=@FILE or @/path/to/.env",
+        hide_env_values = true,
+        help_heading = None,
+        value_parser = RecordParser::new(str::parse::<EnvSecret>),
+        action = clap::ArgAction::Append,
+    )]
+    #[serde(
+        alias = "env",
+        default,
+        serialize_with = "list::flat",
+        deserialize_with = "list::bindings"
+    )]
+    #[locket(docs = "
+        TOML syntax supports list of strings or map form:
+        List form:
+        env = [\"db_password={{..}}\", \"api_key={{..}}\"]
+
+        Map form:
+        [env]
+        db_password = \"{{..}}\"
+        api_key = \"{{..}}\"
+    ")]
+    env_overrides: Vec<Records<EnvSecret>>,
+}
+
+impl From<ExecEnv> for Vec<EnvSecret> {
+    fn from(env: ExecEnv) -> Self {
+        Records::flatten(env.env_files.into_iter().chain(env.env_overrides))
+    }
 }
 
 #[derive(Args, Debug, Clone, Default, Serialize, Deserialize, LayeredConfig)]
@@ -49,50 +110,9 @@ pub struct ExecArgs {
     #[locket(optional)]
     pub interactive: Option<bool>,
 
-    /// Files containing environment variables which may contain secret references
-    #[arg(
-        long = "env-files",
-        env = "LOCKET_ENV_FILE",
-        value_name = "/path/to/.env",
-        alias = "env-file",
-        value_delimiter = ',',
-        hide_env_values = true,
-        help_heading = None,
-        value_parser = crate::path::parse_secret_path,
-        action = clap::ArgAction::Append,
-    )]
-    #[serde(alias = "env-file", default)]
-    pub env_files: Vec<Secret>,
-
-    /// Environment variable overrides which may contain secret references
-    #[arg(
-        long = "env-overrides",
-        alias = "env",
-        short = 'e',
-        env = "LOCKET_ENV",
-        value_name = "KEY=VAL, KEY=@FILE or /path/to/.env",
-        value_delimiter = ',',
-        hide_env_values = true,
-        alias = "env",
-        help_heading = None,
-        action = clap::ArgAction::Append,
-    )]
-    #[serde(
-        alias = "env",
-        default,
-        deserialize_with = "crate::config::parsers::polymorphic_vec"
-    )]
-    #[locket(docs = "
-        TOML syntax supports list of strings or map form:
-        List form:
-        env = [\"db_password={{..}}\", \"api_key={{..}}\"]
-
-        Map form:
-        [env]
-        db_password = \"{{..}}\"
-        api_key = \"{{..}}\"
-    ")]
-    pub env_overrides: Vec<Secret>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub env: ExecEnv,
 
     #[command(flatten)]
     #[serde(flatten)]
@@ -131,7 +151,7 @@ pub struct ExecArgs {
     ///
     /// Must be the last argument(s), following a `--` separator.
     ///
-    /// Example: `locket exec -e locket.env -- docker compose up -d`
+    /// Example: `locket exec --env-file locket.env -- docker compose up -d`
     #[arg(trailing_var_arg = true, help_heading = None)]
     #[serde(default)]
     #[locket(overlay = "crate::config::parsers::vec_replace")]

@@ -10,6 +10,13 @@ mod bws;
 mod infisical;
 #[cfg(any(feature = "op", feature = "connect"))]
 mod op;
+#[cfg(any(
+    feature = "op",
+    feature = "connect",
+    feature = "bao",
+    feature = "infisical"
+))]
+mod url_syntax;
 #[cfg(feature = "bao")]
 pub use bao::{BaoMount, BaoParseError, BaoReference, BaoSecretLocation};
 #[cfg(feature = "bws")]
@@ -21,16 +28,23 @@ pub use infisical::{
 };
 #[cfg(any(feature = "op", feature = "connect"))]
 pub use op::{OpParseError, OpReference};
+#[cfg(any(
+    feature = "op",
+    feature = "connect",
+    feature = "bao",
+    feature = "infisical"
+))]
+pub use url_syntax::{ReferenceUrl, UrlReference, UrlReferenceError};
 
 /// Errors that can occur when parsing a specific Secret Reference string.
 #[derive(Debug, Error)]
 pub enum ReferenceParseError {
-    #[error("unknown or invalid secret format: {0}")]
-    UnknownFormat(String),
+    #[error("unknown or invalid secret format")]
+    UnknownFormat,
 
     #[cfg(any(feature = "op", feature = "connect"))]
     #[error(transparent)]
-    Op(#[from] OpParseError),
+    Op(#[from] UrlReferenceError<OpParseError>),
 
     #[cfg(feature = "bws")]
     #[error("invalid BWS UUID: {0}")]
@@ -38,11 +52,11 @@ pub enum ReferenceParseError {
 
     #[cfg(feature = "infisical")]
     #[error(transparent)]
-    Infisical(#[from] InfisicalParseError),
+    Infisical(#[from] UrlReferenceError<InfisicalParseError>),
 
     #[cfg(feature = "bao")]
     #[error(transparent)]
-    Bao(#[from] BaoParseError),
+    Bao(#[from] UrlReferenceError<BaoParseError>),
 }
 
 /// A parsed reference to a secret.
@@ -135,18 +149,14 @@ impl FromStr for SecretReference {
     type Err = ReferenceParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Check 1Password
         #[cfg(any(feature = "op", feature = "connect"))]
-        if s.starts_with("op://") {
-            let op_ref = OpReference::from_str(s)?;
-            return Ok(Self::OnePassword(op_ref));
+        if let Some(reference) = url_syntax::attempt(s) {
+            return Ok(Self::OnePassword(reference?));
         }
 
-        // Check Infisical
         #[cfg(feature = "infisical")]
-        if s.starts_with("infisical://") {
-            let infisical_ref = InfisicalReference::from_str(s)?;
-            return Ok(Self::Infisical(infisical_ref));
+        if let Some(reference) = url_syntax::attempt(s) {
+            return Ok(Self::Infisical(reference?));
         }
 
         // Check BWS
@@ -155,15 +165,13 @@ impl FromStr for SecretReference {
             return Ok(Self::Bws(bws_ref));
         }
 
-        // Check OpenBao / Vault
         #[cfg(feature = "bao")]
-        if s.starts_with("bao://") {
-            let bao_ref = BaoReference::from_str(s)?;
-            return Ok(Self::Bao(bao_ref));
+        if let Some(reference) = url_syntax::attempt(s) {
+            return Ok(Self::Bao(reference?));
         }
 
         // Fallback
-        Err(ReferenceParseError::UnknownFormat(s.to_string()))
+        Err(ReferenceParseError::UnknownFormat)
     }
 }
 
@@ -174,5 +182,27 @@ mod tests {
     #[test]
     fn test_parse_invalid() {
         assert!(SecretReference::from_str("not-a-secret").is_err());
+    }
+
+    #[cfg(feature = "bao")]
+    #[test]
+    fn text_of_more_than_one_line_is_never_a_reference() {
+        struct Parser;
+        impl HasReference for Parser {
+            type Reference = BaoReference;
+        }
+
+        let reference = Parser.parse("bao://secret/app/field");
+        assert!(reference.is_some());
+        // URL parsing drops these from the end, so they are no part of it.
+        assert_eq!(Parser.parse("bao://secret/app/field \u{1}\n"), reference);
+
+        for text in [
+            "bao://secret/app/field\nPASSWORD=inline-marker",
+            "bao://secret/app/field\tPASSWORD=inline-marker",
+        ] {
+            assert!(Parser.parse(text).is_none(), "{text:?}");
+            assert!(SecretReference::from_str(text).is_err(), "{text:?}");
+        }
     }
 }

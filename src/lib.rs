@@ -12,6 +12,7 @@
 //! * `compose`: Enables Docker CLI Plugin for use as a Docker Compose Provider service
 //! * `exec`: Enables the `exec` command for process environment injection into a child process
 //! * `volume`: Enables the `volume` command for use as a Docker volume driver.
+pub mod binding;
 pub mod cmd;
 #[cfg(feature = "compose")]
 pub mod compose;
@@ -27,7 +28,10 @@ pub mod path;
 pub mod process;
 pub mod provider;
 pub mod secrets;
+pub mod source;
 pub mod template;
+#[cfg(test)]
+mod testing;
 #[cfg(feature = "volume")]
 #[cfg(target_os = "linux")]
 pub mod volume;

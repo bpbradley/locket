@@ -22,6 +22,17 @@ func main() {
 	srv.run(context.Background(), os.Stdin)
 }
 
+// sdkResolver keeps the SDK client reachable for as long as it is used.
+// The SDK releases a client from a finalizer, so holding only its secrets
+// API lets the garbage collector end the session behind it.
+type sdkResolver struct {
+	client *onepassword.Client
+}
+
+func (r sdkResolver) ResolveAll(ctx context.Context, refs []string) (onepassword.ResolveAllResponse, error) {
+	return r.client.Secrets().ResolveAll(ctx, refs)
+}
+
 func sdkClient(ctx context.Context, token string) (resolver, error) {
 	client, err := onepassword.NewClient(ctx,
 		onepassword.WithServiceAccountToken(token),
@@ -30,5 +41,5 @@ func sdkClient(ctx context.Context, token string) (resolver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return client.Secrets(), nil
+	return sdkResolver{client}, nil
 }

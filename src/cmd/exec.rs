@@ -1,15 +1,17 @@
 use crate::cmd::config::exec::ExecConfig;
 use crate::{
-    env::EnvManager,
+    binding::EnvSecret,
+    env::{EnvManager, EnvPlan},
     error::LocketError,
-    events::{EventHandler, FsEvent, HandlerError},
-    path::AbsolutePath,
+    events::{self, Changes, EventHandler, Handled, HandlerError, StoppableHandler, Watches},
     process::ProcessManager,
-    secrets::SecretFileManager,
+    provider::{Interruptible, SecretsProvider},
+    secrets::{InjectionPlan, SecretError, SecretFileManager, SecretManagerConfig},
     watch::FsWatcher,
 };
 use futures::future::BoxFuture;
-use std::collections::HashSet;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
@@ -20,26 +22,52 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
     );
     debug!("effective config: {:#?}", config);
 
-    // Initialize Provider
-    let provider = config.provider.build().await?;
+    run(config).await
+}
 
-    // Initialize managers / secrets
-    let mut env_secrets = config.env_overrides;
-    env_secrets.extend(config.env_files);
-    let env_manager = EnvManager::new(env_secrets, provider.clone());
+/// Nothing on disk has changed when this fails.
+async fn plan(
+    manager: SecretManagerConfig,
+    env: Vec<EnvSecret>,
+) -> Result<(InjectionPlan, EnvPlan), LocketError> {
+    tokio::task::spawn_blocking(move || {
+        let env = EnvPlan::new(env)?;
+        let plan = InjectionPlan::new(manager, env.files())?;
+        Ok((plan, env))
+    })
+    .await
+    .map_err(SecretError::Task)?
+}
+
+pub(super) async fn run(config: ExecConfig) -> Result<(), LocketError> {
+    let max_file_size = config.manager.max_file_size.get();
+    let (plan, env) = plan(config.manager, config.env).await?;
+
+    let stop = CancellationToken::new();
+    let provider = Interruptible::new(config.provider.build().await?, stop.clone());
+    let provider: Arc<dyn SecretsProvider> = Arc::new(provider);
+
+    let env_manager = EnvManager::new(env, provider.clone()).with_limit(max_file_size);
 
     let interactive = config.interactive.unwrap_or(!config.watch);
     let command = config.cmd;
-    let mut process = ProcessManager::new(env_manager, command, interactive, config.timeout);
+    let mut process = ProcessManager::new(
+        env_manager,
+        command,
+        interactive,
+        config.timeout,
+        stop.clone(),
+    );
 
-    let files = SecretFileManager::new(config.manager, provider)?;
+    let mut files = SecretFileManager::from_plan(plan, provider);
 
     // Initial Start
     info!("resolving environment and starting process...");
     files.inject_all().await?;
     process.start().await?;
 
-    let mut handler = ExecOrchestrator::new(process, files);
+    events::cancel_on_signal(stop.clone(), interactive);
+    let mut handler = StoppableHandler::new(ExecOrchestrator::new(process, files), stop);
 
     // Execution Mode Branch
     if config.watch {
@@ -60,45 +88,30 @@ pub async fn exec(config: ExecConfig) -> Result<(), LocketError> {
 struct ExecOrchestrator {
     process: ProcessManager,
     files: SecretFileManager,
-    process_paths: HashSet<AbsolutePath>,
 }
 
 impl ExecOrchestrator {
     pub fn new(process: ProcessManager, files: SecretFileManager) -> Self {
-        let process_paths = process.paths().into_iter().collect();
-        Self {
-            process,
-            files,
-            process_paths,
-        }
+        Self { process, files }
     }
 }
 
 #[async_trait::async_trait]
 impl EventHandler for ExecOrchestrator {
-    fn paths(&self) -> Vec<AbsolutePath> {
-        let mut p = self.files.paths();
-        p.extend(self.process.paths());
-        p
+    fn watches(&self) -> Watches {
+        let mut watches = self.files.watches();
+        watches.merge(self.process.watches());
+        watches
     }
 
-    async fn handle(&mut self, events: Vec<FsEvent>) -> Result<(), HandlerError> {
-        let proc_events: Vec<FsEvent> = events
-            .iter()
-            .filter(|e| e.affects(|p| self.process_paths.contains(p)))
-            .cloned()
-            .collect();
-
-        // SecretFileManager will ignore paths it does not manage.
-        // so it's best to just pass all events
-        self.files.handle(events).await?;
-
-        // Handle Process Restarts
-        if !proc_events.is_empty() {
-            self.process.handle(proc_events).await?;
-        }
-
-        Ok(())
+    /// Each handler picks the paths it reads out of the batch.
+    async fn handle(&mut self, changes: &Changes) -> Result<Handled, HandlerError> {
+        let files = self.files.handle(changes).await?;
+        let process = self.process.handle(changes).await?;
+        Ok(match (files, process) {
+            (Handled::Ignored, Handled::Ignored) => Handled::Ignored,
+            _ => Handled::Acted,
+        })
     }
 
     fn wait(&self) -> BoxFuture<'static, Result<(), HandlerError>> {
@@ -106,7 +119,60 @@ impl EventHandler for ExecOrchestrator {
         self.process.wait()
     }
 
+    fn unfinished(&self) -> bool {
+        self.files.unfinished() || self.process.unfinished()
+    }
+
+    async fn retry(&mut self) -> Result<(), HandlerError> {
+        self.files.retry().await?;
+        self.process.retry().await
+    }
+
     async fn cleanup(&mut self) {
         self.process.cleanup().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::FsEvent;
+    use crate::path::AbsolutePath;
+    use crate::process::ShellCommand;
+    use crate::testing::{Fixture, MockProvider, wait_for_content};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn an_environment_that_could_not_be_reloaded_stays_unfinished_until_it_is() {
+        let fx = Fixture::new();
+        let env_file = fx.write("app.env", "FOO=1\n");
+        let starts = fx.root().join("starts");
+        let provider = Arc::new(MockProvider::new([("test:user", "admin")]));
+
+        let plan = EnvPlan::new(vec![format!("@{}", env_file.display()).parse().unwrap()]).unwrap();
+        let record_start = format!("echo \"$FOO\" >> {}; exec sleep 30", starts.display());
+        let mut process = ProcessManager::new(
+            EnvManager::new(plan, provider.clone()),
+            ShellCommand::new("sh".into(), vec!["-c".into(), record_start]),
+            false,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        );
+        process.start().await.unwrap();
+        wait_for_content(&starts, Some("1\n")).await;
+        let files = SecretFileManager::new(fx.config(&[]), provider.clone()).unwrap();
+        let mut handler = ExecOrchestrator::new(process, files);
+
+        provider.set_outage(true);
+        std::fs::write(&env_file, "FOO=test:user\n").unwrap();
+        let changed = Changes::from_iter([FsEvent::Changed(AbsolutePath::new(&env_file))]);
+        handler.handle(&changed).await.unwrap();
+        assert!(handler.unfinished());
+
+        provider.set_outage(false);
+        handler.retry().await.unwrap();
+        wait_for_content(&starts, Some("1\nadmin\n")).await;
+        assert!(!handler.unfinished());
+        handler.cleanup().await;
     }
 }
