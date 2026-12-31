@@ -156,7 +156,12 @@ impl Survey {
                     }
                 }
                 Ok(_) => {}
-                Err(e) if e.io_error().map(io::Error::kind) == Some(io::ErrorKind::NotFound) => {}
+                // Nothing exists beneath something that is not a directory.
+                Err(e)
+                    if matches!(
+                        e.io_error().map(io::Error::kind),
+                        Some(io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                    ) => {}
                 Err(e) => unseen.push(e.path().unwrap_or(&root).to_path_buf()),
             }
         }
@@ -316,6 +321,13 @@ mod tests {
             read(&path, MemSize::MAX),
             Err(SecretError::NotRegularFile(_))
         ));
+    }
+
+    #[test]
+    fn a_path_beneath_a_file_is_known_to_be_missing() {
+        let fx = Fixture::new();
+        let source = AbsolutePath::new(fx.write("app", "a file").join("key"));
+        assert!(Survey::of(source.clone()).rules_out(&source));
     }
 
     #[test]
