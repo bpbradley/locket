@@ -41,6 +41,7 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket:op
     user: "1000:1000"
+    read_only: true
     container_name: locket
     security_opt:
       - no-new-privileges:true

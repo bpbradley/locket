@@ -92,6 +92,7 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket:bao
     user: "1000:1000"
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:

@@ -49,6 +49,7 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket:infisical
     user: "1000:1000"
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -66,7 +67,7 @@ services:
       - "--infisical-default-project-id=6ca04a90-e171-41c2-b838-fa0d951822e3"
       - "--secret=@/templates/"
 secrets:
-  connect_token:
+  infisical_secret:
     file: /etc/tokens/infisical
 volumes:
   out-infisical: { driver: local, driver_opts: { type: tmpfs, device: tmpfs, o: "uid=1000,gid=1000,mode=0700" } }

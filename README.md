@@ -57,6 +57,7 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket:latest
     user: "65532:65532" # The default user is 65532:65532 (nonroot) when not specified
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -108,6 +109,8 @@ volumes:
 
 The sidecar image runs as user `65532` (`nonroot`) by default. This was adopted from the standards set in Google's popular rootless/distroless images. In addition, locket does not serve inbound requests and requires no elevated privilege. So it is safe to add any additional security measures to docker compose configuration.
 
+Locket only needs to write to its mounted output directory, so the examples set `read_only: true`. If that mount is missing, locket fails instead of writing secrets to the container's disk layer.
+
 It may be useful to explicitly set permissions on the tmpfs driver, to avoid any ambiguity. However, docker will typically set this up correctly when the volume is created, depending on what services depend on it.
 
 ```yaml
@@ -115,12 +118,13 @@ services:
   locket:
     image: ghcr.io/bpbradley/locket
     user: "1000:1000"
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     volumes:
-      - secrets-store:/run/secrets/locket:ro
+      - secrets-store:/run/secrets/locket
 
 volumes:
   secrets-store:
@@ -134,22 +138,22 @@ volumes:
 ### Per-service isolation
 
 Because a binding can target any path, one locket sidecar can feed multiple
-services with least privilege: each service mounts only its own slice of the
-output directory. Newline-separated bindings via `LOCKET_SECRETS` keep the
-whole configuration in one readable block.
+services with least privilege. Each service mounts only its own part of the
+output directory.
 
 ```yaml
 services:
   locket:
     image: ghcr.io/bpbradley/locket:bao
+    read_only: true
     environment:
       BAO_URL: https://openbao.example.com
       BAO_ROLE_ID: 00000000-0000-0000-0000-000000000000
       BAO_SECRET_ID: file:/run/secrets/bao_secret_id
-      LOCKET_SECRETS: |-
-        db/db_pass={{ bao://stacks/myapp/db_pass }}
-        app/db_pass={{ bao://stacks/myapp/db_pass }}
-        app/app_pass={{ bao://stacks/myapp/app_pass }}
+    command:
+      - "--secret=db/db_pass={{ bao://stacks/myapp/db_pass }}"
+      - "--secret=app/db_pass={{ bao://stacks/myapp/db_pass }}"
+      - "--secret=app/app_pass={{ bao://stacks/myapp/app_pass }}"
     secrets:
       - bao_secret_id
     volumes:
@@ -435,6 +439,7 @@ services:
     image: ghcr.io/bpbradley/locket:op # Can use the 1pass specific tag
     container_name: locket
     user: "65532:65532" 
+    read_only: true
     environment:
       OP_SERVICE_ACCOUNT_TOKEN: file:/run/secrets/op_token
     secrets:
