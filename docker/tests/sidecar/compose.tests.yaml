@@ -3,6 +3,7 @@ services:
     locket-aio:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:latest
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -27,6 +28,7 @@ services:
     locket-connect:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:connect
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -50,6 +52,7 @@ services:
     locket-op:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:op
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -71,6 +74,7 @@ services:
     locket-bws:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:bws
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -92,6 +96,7 @@ services:
     locket-infisical:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:infisical
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -116,6 +121,7 @@ services:
     locket-bao:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:bao
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
@@ -140,6 +146,7 @@ services:
     locket-fanout:
         image: ${LOCKET_IMAGE_REPO:-ghcr.io/bpbradley/locket}:connect
         user: "1000:1000"
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:

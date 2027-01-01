@@ -4,6 +4,7 @@ services:
     locket:
         user: "1000:1000" #default is 65532:65532 if not provided
         image: ghcr.io/bpbradley/locket:latest
+        read_only: true
         security_opt:
             - no-new-privileges:true
         cap_drop:
