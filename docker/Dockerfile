@@ -79,7 +79,7 @@ RUN install -d -m 0755 skeleton \
     && install -d -m 0755 /usr/local/bin \
     && install -d -m 0755 /home/nonroot && chown nonroot:nonroot /home/nonroot \
     && install -d -m 0755 /templates && chown nonroot:nonroot /templates \
-    && install -d -m 0755 /run/secrets && chown nonroot:nonroot /run/secrets \
+    && install -d -m 0755 /run/secrets \
     && install -d -m 0755 /etc/locket && chown nonroot:nonroot /etc/locket \
     && apk add --no-cache ca-certificates
 
@@ -108,7 +108,9 @@ COPY --from=rootfs /etc/passwd /etc/passwd
 COPY --from=rootfs /etc/group /etc/group
 COPY --from=rootfs --chown=nonroot:nonroot /home/nonroot /home/nonroot
 COPY --from=rootfs --chown=nonroot:nonroot /templates /templates
-COPY --from=rootfs --chown=nonroot:nonroot /run/secrets /run/secrets
+# Left to root so that a forgotten output mount is an error, and secrets are
+# never written to the container's own layer.
+COPY --from=rootfs /run/secrets /run/secrets
 COPY --from=rootfs --chmod=644 /etc/passwd.min /etc/passwd
 COPY --from=rootfs --chmod=644 /etc/group.min /etc/group
 COPY --from=rootfs --chown=nonroot:nonroot /etc/locket /etc/locket
@@ -116,7 +118,6 @@ COPY --from=builder /locket /usr/local/bin/locket
 
 WORKDIR /
 USER nonroot:nonroot
-VOLUME ["/run/secrets/locket", "/templates"]
 HEALTHCHECK --interval=5s --timeout=3s --retries=30 \
     CMD ["locket","healthcheck"]
 ENTRYPOINT ["locket","inject", "--config", "/etc/locket/locket.toml"]
@@ -155,5 +156,4 @@ RUN addgroup -g 65532 nonroot \
 
 COPY --from=opbridge /locket-op-bridge /usr/local/bin/locket-op-bridge
 COPY --from=builder /locket /usr/local/bin/locket
-VOLUME ["/run/secrets/locket", "/templates"]
 ENTRYPOINT ["/bin/bash"]
